@@ -213,3 +213,38 @@ using (
 
 alter publication supabase_realtime add table public.messages;
 alter publication supabase_realtime add table public.couple_stats;
+
+-- 7. Tabel Lokasi Terakhir Pasangan (Realtime Map)
+create table if not exists public.user_locations (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  display_name text not null,
+  latitude double precision not null,
+  longitude double precision not null,
+  battery_level int,
+  is_sharing boolean default true,
+  updated_at timestamptz default now()
+);
+
+create index if not exists idx_user_locations_couple_id on public.user_locations (couple_id);
+
+alter table public.user_locations enable row level security;
+grant select, insert, update, delete on public.user_locations to authenticated;
+
+create policy "Couple members can view partner location"
+on public.user_locations for select
+to authenticated
+using (public.is_couple_member(couple_id));
+
+create policy "Users can upsert their own location"
+on public.user_locations for insert
+to authenticated
+with check ((select auth.uid()) = user_id and public.is_couple_member(couple_id));
+
+create policy "Users can update their own location"
+on public.user_locations for update
+to authenticated
+using ((select auth.uid()) = user_id)
+with check ((select auth.uid()) = user_id and public.is_couple_member(couple_id));
+
+alter publication supabase_realtime add table public.user_locations;

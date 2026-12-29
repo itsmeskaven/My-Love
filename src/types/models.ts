@@ -29,6 +29,17 @@ export interface MemoryItem {
   created_at: string;
 }
 
+export interface UserLocation {
+  user_id: string;
+  couple_id: string;
+  display_name: string;
+  latitude: number;
+  longitude: number;
+  battery_level: number | null;
+  is_sharing: boolean;
+  updated_at: string;
+}
+
 export const XP_REWARDS = {
   TEXT_CHAT: 5,
   INTERACTIVE: 15,

@@ -36,6 +36,15 @@ export default function TabsLayout() {
         }}
       />
       <Tabs.Screen
+        name="location"
+        options={{
+          title: 'Lokasi',
+          tabBarIcon: ({ color, size }) => (
+            <Ionicons name="location" size={size} color={typeof color === 'string' ? color : Colors.textMuted} />
+          ),
+        }}
+      />
+      <Tabs.Screen
         name="games"
         options={{
           title: 'Games',
