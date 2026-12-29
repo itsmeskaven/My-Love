@@ -1,7 +1,7 @@
-import { Ionicons } from '@expo/vector-icons';
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -104,9 +104,11 @@ export function AuthScreen() {
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        <View style={styles.logoCircle}>
-          <Ionicons name="heart" size={34} color={Colors.primary} />
-        </View>
+        <Image
+          source={require('../../assets/logo.png')}
+          style={styles.logoImage}
+          resizeMode="contain"
+        />
         <Text style={styles.title}>My Love</Text>
         <Text style={styles.subtitle}>
           {isRegister ? 'Buat akun & hubungkan kode pasangan' : 'Masuk ke ruang berdua'}
@@ -217,13 +219,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 22,
     paddingVertical: 32,
   },
-  logoCircle: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    backgroundColor: Colors.primaryLight,
-    alignItems: 'center',
-    justifyContent: 'center',
+  logoImage: {
+    width: 84,
+    height: 84,
     alignSelf: 'center',
   },
   title: {

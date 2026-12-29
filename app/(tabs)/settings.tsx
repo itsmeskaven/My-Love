@@ -5,6 +5,7 @@ import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -113,10 +114,14 @@ export default function SettingsTabScreen() {
       <View style={styles.card}>
         <View style={styles.cardHeader}>
           <View style={styles.iconCircle}>
-            <Ionicons name="cloud-download" size={22} color={Colors.primary} />
+            <Image
+              source={require('../../assets/logo.png')}
+              style={styles.brandLogo}
+              resizeMode="contain"
+            />
           </View>
           <View style={styles.headerTextCol}>
-            <Text style={styles.cardTitle}>Pembaruan Aplikasi</Text>
+            <Text style={styles.cardTitle}>My Love • Pembaruan Aplikasi</Text>
             <Text style={styles.cardSub}>
               Versi terpasang: v{currentVersion}{' '}
               {Updates.channel ? `(${Updates.channel})` : ''}
@@ -291,6 +296,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginRight: 12,
   },
+  brandLogo: { width: 30, height: 30 },
   headerTextCol: { flex: 1 },
   cardTitle: { fontSize: 16, fontWeight: '700', color: Colors.text },
   cardSub: { fontSize: 12, color: Colors.textMuted, marginTop: 2 },
