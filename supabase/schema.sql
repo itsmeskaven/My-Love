@@ -1,0 +1,215 @@
+-- 1. Tabel Utama My Love
+create table if not exists public.couple_stats (
+  id uuid primary key default gen_random_uuid(),
+  couple_code text unique not null,
+  level int not null default 1,
+  current_xp int not null default 0,
+  streak_days int not null default 0,
+  last_active_date date not null default current_date
+);
+
+create table if not exists public.messages (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid not null references public.couple_stats(id) on delete cascade,
+  sender_name text not null,
+  text text,
+  message_type text not null default 'TEXT' check (message_type in ('TEXT', 'INTERACTIVE_EMOJI', 'POKE')),
+  reaction text,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.memories (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid not null references public.couple_stats(id) on delete cascade,
+  media_url text not null,
+  is_video boolean not null default false,
+  caption text,
+  uploaded_by text not null,
+  created_at timestamptz not null default now()
+);
+
+-- 2. Tabel penghubung user Supabase Auth ke couple_stats
+create table if not exists public.couple_members (
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  user_id uuid references auth.users(id) on delete cascade not null,
+  joined_at timestamptz not null default now(),
+  primary key (couple_id, user_id)
+);
+
+create index if not exists idx_messages_couple_created on public.messages (couple_id, created_at);
+create index if not exists idx_memories_couple_created on public.memories (couple_id, created_at desc);
+create index if not exists idx_couple_members_user_id on public.couple_members (user_id);
+
+alter table public.couple_stats enable row level security;
+alter table public.messages enable row level security;
+alter table public.memories enable row level security;
+alter table public.couple_members enable row level security;
+
+-- 3. Fungsi helper cek keanggotaan pasangan
+create or replace function public.is_couple_member(target_couple_id uuid)
+returns boolean
+language sql
+security definer
+stable
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.couple_members
+    where couple_id = target_couple_id
+      and user_id = (select auth.uid())
+  );
+$$;
+
+revoke execute on function public.is_couple_member(uuid) from public, anon;
+grant execute on function public.is_couple_member(uuid) to authenticated;
+
+-- 4. RPC buat/gabung pasangan dengan couple_code (maks 2 anggota)
+create or replace function public.join_or_create_couple(p_couple_code text)
+returns public.couple_stats
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := (select auth.uid());
+  v_code text := upper(btrim(coalesce(p_couple_code, '')));
+  v_couple public.couple_stats;
+  v_member_count int;
+  v_already_member boolean;
+begin
+  if v_uid is null then
+    raise exception 'Silakan login terlebih dahulu.';
+  end if;
+
+  if char_length(v_code) < 3 then
+    raise exception 'Kode pasangan minimal 3 karakter.';
+  end if;
+
+  select * into v_couple from public.couple_stats where couple_code = v_code;
+
+  if not found then
+    insert into public.couple_stats (couple_code, level, current_xp, streak_days, last_active_date)
+    values (v_code, 1, 0, 1, current_date)
+    on conflict (couple_code) do update set couple_code = excluded.couple_code
+    returning * into v_couple;
+  end if;
+
+  select exists (
+    select 1 from public.couple_members where couple_id = v_couple.id and user_id = v_uid
+  ) into v_already_member;
+
+  if not v_already_member then
+    select count(*) into v_member_count from public.couple_members where couple_id = v_couple.id;
+    if v_member_count >= 2 then
+      raise exception 'Kode pasangan % sudah terisi penuh (2 orang). Gunakan kode baru.', v_code;
+    end if;
+
+    insert into public.couple_members (couple_id, user_id)
+    values (v_couple.id, v_uid)
+    on conflict do nothing;
+  end if;
+
+  return v_couple;
+end;
+$$;
+
+revoke execute on function public.join_or_create_couple(text) from public, anon;
+grant execute on function public.join_or_create_couple(text) to authenticated;
+
+grant select, insert, update, delete on public.couple_stats, public.messages, public.memories, public.couple_members to authenticated;
+
+-- 5. RLS Policies berbasis is_couple_member
+create policy "Members can view their couple memberships"
+on public.couple_members for select
+to authenticated
+using (user_id = (select auth.uid()) or public.is_couple_member(couple_id));
+
+create policy "Authenticated users can join a couple"
+on public.couple_members for insert
+to authenticated
+with check (user_id = (select auth.uid()));
+
+create policy "Couple members can view stats"
+on public.couple_stats for select
+to authenticated
+using (public.is_couple_member(id));
+
+create policy "Couple members can update stats"
+on public.couple_stats for update
+to authenticated
+using (public.is_couple_member(id))
+with check (public.is_couple_member(id));
+
+create policy "Authenticated users can create couple_stats"
+on public.couple_stats for insert
+to authenticated
+with check ((select auth.uid()) is not null);
+
+create policy "Couple members can read messages"
+on public.messages for select
+to authenticated
+using (public.is_couple_member(couple_id));
+
+create policy "Couple members can send messages"
+on public.messages for insert
+to authenticated
+with check (public.is_couple_member(couple_id));
+
+create policy "Couple members can update reactions"
+on public.messages for update
+to authenticated
+using (public.is_couple_member(couple_id))
+with check (public.is_couple_member(couple_id));
+
+create policy "Couple members can delete messages"
+on public.messages for delete
+to authenticated
+using (public.is_couple_member(couple_id));
+
+create policy "Couple members can view memories"
+on public.memories for select
+to authenticated
+using (public.is_couple_member(couple_id));
+
+create policy "Couple members can add memories"
+on public.memories for insert
+to authenticated
+with check (public.is_couple_member(couple_id));
+
+create policy "Couple members can delete memories"
+on public.memories for delete
+to authenticated
+using (public.is_couple_member(couple_id));
+
+-- 6. Storage Bucket & RLS ('memories')
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('memories', 'memories', true, 15728640, array['image/webp', 'image/jpeg', 'image/png', 'video/mp4', 'video/quicktime'])
+on conflict (id) do nothing;
+
+create policy "Couple members can view their memory files"
+on storage.objects for select
+to authenticated
+using (
+  bucket_id = 'memories'
+  and public.is_couple_member((storage.foldername(name))[1]::uuid)
+);
+
+create policy "Couple members can upload memory files"
+on storage.objects for insert
+to authenticated
+with check (
+  bucket_id = 'memories'
+  and public.is_couple_member((storage.foldername(name))[1]::uuid)
+);
+
+create policy "Couple members can delete memory files"
+on storage.objects for delete
+to authenticated
+using (
+  bucket_id = 'memories'
+  and public.is_couple_member((storage.foldername(name))[1]::uuid)
+);
+
+alter publication supabase_realtime add table public.messages;
+alter publication supabase_realtime add table public.couple_stats;

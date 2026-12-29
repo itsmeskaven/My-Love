@@ -1,0 +1,56 @@
+export type MessageType = 'TEXT' | 'INTERACTIVE_EMOJI' | 'POKE';
+
+export interface CoupleStats {
+  id: string;
+  couple_code: string;
+  level: number;
+  current_xp: number;
+  streak_days: number;
+  last_active_date: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  couple_id: string;
+  sender_name: string;
+  text: string | null;
+  message_type: MessageType;
+  reaction: string | null;
+  created_at: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  couple_id: string;
+  media_url: string;
+  is_video: boolean;
+  caption: string | null;
+  uploaded_by: string;
+  created_at: string;
+}
+
+export const XP_REWARDS = {
+  TEXT_CHAT: 5,
+  INTERACTIVE: 15,
+  MINI_GAME: 25,
+} as const;
+
+export function getTargetXp(level: number): number {
+  return 100 * Math.max(1, level);
+}
+
+export function applyXpAndLevelUp(
+  level: number,
+  currentXp: number,
+  addedXp: number
+): { level: number; current_xp: number } {
+  let nextLevel = Math.max(1, level);
+  let remainingXp = Math.max(0, currentXp + addedXp);
+
+  while (remainingXp >= getTargetXp(nextLevel)) {
+    remainingXp -= getTargetXp(nextLevel);
+    nextLevel += 1;
+  }
+
+  return { level: nextLevel, current_xp: remainingXp };
+}
