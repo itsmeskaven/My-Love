@@ -40,18 +40,18 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Bump version & Android versionCode (keep runtimeVersion consistent for expo-updates OTA)
+      - name: Bump version & Android versionCode
         run: |
           node -e '
             const fs = require("fs");
             const appJson = JSON.parse(fs.readFileSync("app.json", "utf8"));
             const runNum = Number(process.env.GITHUB_RUN_NUMBER || 1);
             appJson.expo.version = `1.0.${runNum}`;
-            appJson.expo.runtimeVersion = appJson.expo.runtimeVersion || "1.0.0";
+            appJson.expo.runtimeVersion = { policy: "appVersion" };
             appJson.expo.android = appJson.expo.android || {};
             appJson.expo.android.versionCode = runNum;
             fs.writeFileSync("app.json", JSON.stringify(appJson, null, 2));
-            console.log("Set version:", appJson.expo.version, "runtimeVersion:", appJson.expo.runtimeVersion, "versionCode:", runNum);
+            console.log("Set version:", appJson.expo.version, "runtimeVersion:", JSON.stringify(appJson.expo.runtimeVersion), "versionCode:", runNum);
           '
 
       - name: Publish OTA Update via EAS Update (if EXPO_TOKEN secret is set)
