@@ -1,35 +1,27 @@
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
+import { Platform } from 'react-native';
 import { supabase } from '@/lib/supabase';
 
 const STORAGE_BUCKET = 'memories';
 const MAX_IMAGE_WIDTH = 1080;
 const IMAGE_COMPRESS_QUALITY = 0.65;
-const MAX_VIDEO_DURATION_SEC = 30;
-const MAX_VIDEO_BYTES = 15 * 1024 * 1024; // 15 MB batas aman kuota storage
 
-export const VIDEO_PICKER_OPTIONS: ImagePicker.ImagePickerOptions = {
-  mediaTypes: ['videos'],
-  allowsEditing: true,
-  videoMaxDuration: MAX_VIDEO_DURATION_SEC,
+export const MEDIA_PICKER_OPTIONS: ImagePicker.ImagePickerOptions = {
+  mediaTypes: ['images', 'videos'],
+  allowsEditing: false,
+  quality: 1,
   videoQuality: ImagePicker.UIImagePickerControllerQualityType.Medium,
+  videoExportPreset: ImagePicker.VideoExportPreset.H264_1280x720,
 };
-
-export interface VideoValidationMeta {
-  duration?: number | null; // detik atau milidetik dari expo-image-picker
-  fileSize?: number | null;
-  mimeType?: string | null;
-}
-
-function buildStoragePath(coupleId: string, ext: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `${coupleId}/${Date.now()}-${rand}.${ext}`;
-}
 
 export async function compressAndUploadImage(
   uri: string,
-  coupleId: string
+  coupleId: string,
+  onProgress?: (percent: number) => void
 ): Promise<string> {
+  onProgress?.(10);
+
   const initialRef = await ImageManipulator.manipulate(uri).renderAsync();
   const targetRef =
     initialRef.width > MAX_IMAGE_WIDTH
@@ -58,9 +50,13 @@ export async function compressAndUploadImage(
     ext = 'jpg';
   }
 
+  onProgress?.(45);
+
+  const filePath = `${coupleId}/${Date.now()}.${ext}`;
   const response = await fetch(savedUri);
   const arrayBuffer = await response.arrayBuffer();
-  const filePath = buildStoragePath(coupleId, ext);
+
+  onProgress?.(75);
 
   const { error } = await supabase.storage
     .from(STORAGE_BUCKET)
@@ -73,6 +69,7 @@ export async function compressAndUploadImage(
     throw error;
   }
 
+  onProgress?.(100);
   const { data } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(filePath);
   return data.publicUrl;
 }
@@ -80,41 +77,83 @@ export async function compressAndUploadImage(
 export async function uploadCompressedVideo(
   uri: string,
   coupleId: string,
-  meta?: VideoValidationMeta
+  onProgress?: (percent: number) => void
 ): Promise<string> {
-  if (meta?.duration != null && meta.duration > 0) {
-    // expo-image-picker mengembalikan milidetik di native (misal 30000 = 30 detik)
-    const durationSec = meta.duration > 300 ? meta.duration / 1000 : meta.duration;
-    if (durationSec > MAX_VIDEO_DURATION_SEC + 0.5) {
-      throw new Error(`Durasi video maksimal ${MAX_VIDEO_DURATION_SEC} detik.`);
-    }
+  // TODO: Integrasikan `react-native-compressor` (Video.compress) di build APK native
+  // jika nanti ingin kompresi video hardware/FFmpeg lebih agresif sebelum di-upload.
+  const timestamp = Date.now();
+  const filePath = `${coupleId}/${timestamp}.mp4`;
+  const supabaseUrl = (process.env.EXPO_PUBLIC_SUPABASE_URL ?? '').replace(/\/$/, '');
+  const publishableKey = process.env.EXPO_PUBLIC_SUPABASE_KEY ?? '';
+
+  const { data: sessionData } = await supabase.auth.getSession();
+  const accessToken = sessionData.session?.access_token ?? publishableKey;
+
+  if (Platform.OS === 'web') {
+    onProgress?.(20);
+    const res = await fetch(uri);
+    const blob = await res.blob();
+    const { error } = await supabase.storage
+      .from(STORAGE_BUCKET)
+      .upload(filePath, blob, {
+        contentType: 'video/mp4',
+        upsert: false,
+      });
+    if (error) throw error;
+    onProgress?.(100);
+    return supabase.storage.from(STORAGE_BUCKET).getPublicUrl(filePath).data.publicUrl;
   }
 
-  if (meta?.fileSize != null && meta.fileSize > MAX_VIDEO_BYTES) {
-    throw new Error('Ukuran video maksimal 15 MB agar hemat kuota storage.');
-  }
+  // Streaming upload langsung dari disk Android/iOS dengan progress real-time (anti-OOM untuk video panjang)
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(
+      'POST',
+      `${supabaseUrl}/storage/v1/object/${STORAGE_BUCKET}/${filePath}`
+    );
+    xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+    xhr.setRequestHeader('apikey', publishableKey);
+    xhr.setRequestHeader('x-upsert', 'false');
 
-  const response = await fetch(uri);
-  const arrayBuffer = await response.arrayBuffer();
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        const pct = Math.min(99, Math.max(1, Math.round((event.loaded / event.total) * 100)));
+        onProgress?.(pct);
+      }
+    };
 
-  if (arrayBuffer.byteLength > MAX_VIDEO_BYTES) {
-    throw new Error('Ukuran video melebihi 15 MB. Pilih video maksimal 30 detik dengan kualitas Medium.');
-  }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        let message = `Upload video gagal (HTTP ${xhr.status})`;
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { message?: string; error?: string };
+          if (parsed.message || parsed.error) {
+            message = parsed.message || parsed.error || message;
+          }
+        } catch {
+          // Gunakan pesan status HTTP default
+        }
+        reject(new Error(message));
+      }
+    };
 
-  const mimeType = meta?.mimeType || 'video/mp4';
-  const ext = mimeType.includes('quicktime') ? 'mov' : 'mp4';
-  const filePath = buildStoragePath(coupleId, ext);
+    xhr.onerror = () => {
+      reject(new Error('Koneksi jaringan terputus saat mengunggah video.'));
+    };
 
-  const { error } = await supabase.storage
-    .from(STORAGE_BUCKET)
-    .upload(filePath, arrayBuffer, {
-      contentType: mimeType,
-      upsert: false,
-    });
+    const formData = new FormData();
+    formData.append('cacheControl', '3600');
+    formData.append('', {
+      uri,
+      name: `${timestamp}.mp4`,
+      type: 'video/mp4',
+    } as unknown as Blob);
 
-  if (error) {
-    throw error;
-  }
+    xhr.send(formData);
+  });
 
   const { data } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(filePath);
   return data.publicUrl;
