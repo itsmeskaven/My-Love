@@ -1,4 +1,13 @@
 export type MessageType = 'TEXT' | 'INTERACTIVE_EMOJI' | 'POKE';
+export type MessageDeliveryStatus = 'pending' | 'delivered' | 'read';
+
+export interface CoupleMemberProfile {
+  couple_id: string;
+  user_id: string;
+  display_name: string | null;
+  avatar_url: string | null;
+  joined_at?: string;
+}
 
 export interface CoupleStats {
   id: string;
@@ -12,10 +21,13 @@ export interface CoupleStats {
 export interface ChatMessage {
   id: string;
   couple_id: string;
+  sender_id?: string | null;
   sender_name: string;
   text: string | null;
   message_type: MessageType;
   reaction: string | null;
+  status?: MessageDeliveryStatus;
+  read_at?: string | null;
   created_at: string;
 }
 
@@ -37,6 +49,10 @@ export interface UserLocation {
   longitude: number;
   battery_level: number | null;
   is_sharing: boolean;
+  home_lat?: number | null;
+  home_lng?: number | null;
+  is_at_home?: boolean | null;
+  avatar_url?: string | null;
   updated_at: string;
 }
 

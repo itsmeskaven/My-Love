@@ -5,6 +5,11 @@ import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 import { getOrCreateCoupleStats, loadLocalProfile } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  calculateHaversineMeters,
+  HOME_GEOFENCE_METERS,
+  sendLocalNotification,
+} from '@/services/notifications';
 
 export const BACKGROUND_LOCATION_TASK = 'BACKGROUND_LOCATION_TASK';
 const TRACKING_CTX_KEY = 'mylove_location_tracking_ctx_v1';
@@ -64,7 +69,44 @@ async function pushLocationToSupabase(
   const ctx = explicitCtx ?? (await resolveTrackingContext());
   if (!ctx) return;
 
-  const batteryLevel = await getBatteryPercent();
+  const [batteryLevel, existingRes] = await Promise.all([
+    getBatteryPercent(),
+    supabase
+      .from('user_locations')
+      .select('home_lat, home_lng, is_at_home')
+      .eq('user_id', ctx.userId)
+      .maybeSingle(),
+  ]);
+
+  const existing = existingRes.data as {
+    home_lat?: number | null;
+    home_lng?: number | null;
+    is_at_home?: boolean | null;
+  } | null;
+
+  let nextIsAtHome: boolean | null = existing?.is_at_home ?? false;
+  if (existing?.home_lat != null && existing?.home_lng != null) {
+    const distToHome = calculateHaversineMeters(
+      coords.latitude,
+      coords.longitude,
+      existing.home_lat,
+      existing.home_lng
+    );
+    const insideHome = distToHome <= HOME_GEOFENCE_METERS;
+
+    if (
+      typeof existing.is_at_home === 'boolean' &&
+      existing.is_at_home !== insideHome
+    ) {
+      void sendLocalNotification(
+        insideHome ? 'Sampai di Rumah 🏠' : 'Keluar dari Rumah 🚗',
+        insideHome
+          ? 'Kamu berada dalam radius 50m dari lokasi rumah.'
+          : 'Kamu baru saja keluar dari radius 50m lokasi rumah.'
+      );
+    }
+    nextIsAtHome = insideHome;
+  }
 
   await supabase.from('user_locations').upsert(
     {
@@ -75,6 +117,7 @@ async function pushLocationToSupabase(
       longitude: coords.longitude,
       battery_level: batteryLevel,
       is_sharing: true,
+      is_at_home: nextIsAtHome,
       updated_at: new Date().toISOString(),
     },
     { onConflict: 'user_id' }
@@ -85,9 +128,7 @@ if (Platform.OS !== 'web' && !TaskManager.isTaskDefined(BACKGROUND_LOCATION_TASK
   TaskManager.defineTask<BackgroundLocationPayload>(
     BACKGROUND_LOCATION_TASK,
     async ({ data, error }) => {
-      if (error) {
-        return;
-      }
+      if (error) return;
       const latest = data?.locations?.[data.locations.length - 1];
       if (!latest?.coords) return;
 
@@ -106,6 +147,60 @@ export async function isLocationSharingActive(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function saveMyHomeLocation(params: {
+  homeLat: number;
+  homeLng: number;
+  coupleId: string;
+  displayName: string;
+  currentLat?: number;
+  currentLng?: number;
+}): Promise<void> {
+  const { data } = await supabase.auth.getUser();
+  const user = data.user;
+  if (!user) throw new Error('Silakan login terlebih dahulu.');
+
+  let curLat = params.currentLat;
+  let curLng = params.currentLng;
+
+  if (curLat == null || curLng == null) {
+    const fg = await Location.requestForegroundPermissionsAsync();
+    if (fg.granted) {
+      const pos = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
+      }).catch(() => null);
+      if (pos?.coords) {
+        curLat = pos.coords.latitude;
+        curLng = pos.coords.longitude;
+      }
+    }
+  }
+
+  const finalLat = curLat ?? params.homeLat;
+  const finalLng = curLng ?? params.homeLng;
+  const isAtHome =
+    calculateHaversineMeters(finalLat, finalLng, params.homeLat, params.homeLng) <=
+    HOME_GEOFENCE_METERS;
+  const batteryLevel = await getBatteryPercent();
+
+  const { error } = await supabase.from('user_locations').upsert(
+    {
+      user_id: user.id,
+      couple_id: params.coupleId,
+      display_name: params.displayName,
+      latitude: finalLat,
+      longitude: finalLng,
+      battery_level: batteryLevel,
+      home_lat: params.homeLat,
+      home_lng: params.homeLng,
+      is_at_home: isAtHome,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'user_id' }
+  );
+
+  if (error) throw error;
 }
 
 export async function startSharingLocation(options?: {
@@ -146,7 +241,6 @@ export async function startSharingLocation(options?: {
   };
   await AsyncStorage.setItem(TRACKING_CTX_KEY, JSON.stringify(ctx));
 
-  // Kirim titik awal seketika agar pin langsung muncul di peta
   const initialPos = await Location.getCurrentPositionAsync({
     accuracy: Location.Accuracy.Balanced,
   }).catch(() => null);
@@ -177,7 +271,7 @@ export async function startSharingLocation(options?: {
     foregroundService: {
       notificationTitle: 'My Love',
       notificationBody: 'My Love sedang berbagi lokasi aktif',
-      notificationColor: '#E11D48',
+      notificationColor: '#E15B78',
     },
   });
 }

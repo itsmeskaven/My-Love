@@ -316,3 +316,29 @@ create policy "Couple access game_rooms" on public.game_rooms for all to authent
 alter publication supabase_realtime add table public.game_rooms;
 alter publication supabase_realtime add table public.savings_goals;
 alter publication supabase_realtime add table public.couple_events;
+
+-- 11. Kolom Geofence Rumah 50m, Foto Profil, & Status Centang Pesan
+alter table public.user_locations
+  add column if not exists home_lat double precision,
+  add column if not exists home_lng double precision,
+  add column if not exists is_at_home boolean default false,
+  add column if not exists avatar_url text;
+
+alter table public.couple_members
+  add column if not exists display_name text,
+  add column if not exists avatar_url text;
+
+create policy "Members can update own profile"
+  on public.couple_members for update
+  to authenticated
+  using (user_id = (select auth.uid()))
+  with check (user_id = (select auth.uid()));
+
+alter table public.messages
+  add column if not exists sender_id uuid references auth.users(id) on delete set null,
+  add column if not exists status text default 'delivered' check (status in ('pending', 'delivered', 'read')),
+  add column if not exists read_at timestamptz;
+
+alter publication supabase_realtime add table public.couple_members;
+alter publication supabase_realtime add table public.memories;
+alter publication supabase_realtime add table public.savings_transactions;

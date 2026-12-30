@@ -1,6 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Tabs, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Image } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
+import { Tabs, useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -24,14 +26,20 @@ import {
   saveLocalProfile,
 } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  isChatScreenFocused,
+  setChatScreenFocused,
+} from '@/services/notifications';
 import { Colors } from '@/theme/colors';
 import {
   ChatMessage,
+  CoupleMemberProfile,
   CoupleStats,
   getTargetXp,
   MessageType,
   XP_REWARDS,
 } from '@/types/models';
+import { compressAndUploadAvatar } from '@/utils/mediaCompressor';
 
 const REACTION_OPTIONS = ['❤️', '🥰', '😂', '🥺', '🔥', '👍'];
 
@@ -52,19 +60,22 @@ export default function ChatTabScreen() {
   const router = useRouter();
   const listRef = useRef<FlatList<ChatMessage>>(null);
 
+  const [myUserId, setMyUserId] = useState<string | null>(null);
   const [profile, setProfile] = useState<LocalCoupleProfile>({
     coupleCode: 'MYLOVE',
     myName: 'Aku',
     partnerName: 'Sayang',
   });
   const [stats, setStats] = useState<CoupleStats | null>(null);
+  const [members, setMembers] = useState<CoupleMemberProfile[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [loading, setLoading] = useState(true);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [showQuickBar, setShowQuickBar] = useState(false);
   const [reactionTarget, setReactionTarget] = useState<ChatMessage | null>(null);
 
-  // Modal pengaturan identitas pasangan
+  // Modal pengaturan identitas & foto profil
   const [showSetupModal, setShowSetupModal] = useState(false);
   const [draftMyName, setDraftMyName] = useState('');
   const [draftPartnerName, setDraftPartnerName] = useState('');
@@ -99,12 +110,54 @@ export default function ChatTabScreen() {
     [burstScale]
   );
 
-  // Load profil lokal saat pertama dibuka
-  useEffect(() => {
-    loadLocalProfile().then(setProfile);
+  const markUnreadFromPartnerAsRead = useCallback(
+    async (coupleId: string, uid: string | null, myName: string) => {
+      if (!isSupabaseConfigured) return;
+      const nowIso = new Date().toISOString();
+
+      let query = supabase
+        .from('messages')
+        .update({ status: 'read', read_at: nowIso })
+        .eq('couple_id', coupleId)
+        .neq('status', 'read');
+
+      if (uid) {
+        query = query.or(`sender_id.neq.${uid},and(sender_id.is.null,sender_name.neq.${myName})`);
+      } else {
+        query = query.neq('sender_name', myName);
+      }
+
+      await query;
+    },
+    []
+  );
+
+  const fetchMembers = useCallback(async (coupleId: string) => {
+    const { data } = await supabase
+      .from('couple_members')
+      .select('*')
+      .eq('couple_id', coupleId);
+    if (data) {
+      setMembers(data as CoupleMemberProfile[]);
+    }
   }, []);
 
-  // Init couple_stats, fetch messages, & subscribe Supabase Realtime
+  useFocusEffect(
+    useCallback(() => {
+      setChatScreenFocused(true);
+      loadLocalProfile().then((p) => {
+        setProfile(p);
+        if (stats?.id) {
+          void markUnreadFromPartnerAsRead(stats.id, myUserId, p.myName);
+        }
+      });
+
+      return () => {
+        setChatScreenFocused(false);
+      };
+    }, [stats?.id, myUserId, markUnreadFromPartnerAsRead])
+  );
+
   useEffect(() => {
     if (!isSupabaseConfigured) {
       setLoading(false);
@@ -117,9 +170,26 @@ export default function ChatTabScreen() {
     async function setupRoom() {
       setLoading(true);
       try {
-        const couple = await getOrCreateCoupleStats(profile.coupleCode);
+        const [{ data: userRes }, couple] = await Promise.all([
+          supabase.auth.getUser(),
+          getOrCreateCoupleStats(profile.coupleCode),
+        ]);
         if (!active) return;
+
+        const uid = userRes.user?.id ?? null;
+        setMyUserId(uid);
         setStats(couple);
+
+        // Sinkronkan display_name saya ke couple_members
+        if (uid) {
+          await supabase
+            .from('couple_members')
+            .update({ display_name: profile.myName })
+            .eq('couple_id', couple.id)
+            .eq('user_id', uid);
+        }
+
+        await fetchMembers(couple.id);
 
         const { data: initialMsgs, error: msgErr } = await supabase
           .from('messages')
@@ -132,8 +202,12 @@ export default function ChatTabScreen() {
         if (!active) return;
         setMessages((initialMsgs as ChatMessage[]) ?? []);
 
+        if (isChatScreenFocused()) {
+          void markUnreadFromPartnerAsRead(couple.id, uid, profile.myName);
+        }
+
         realtimeChannel = supabase
-          .channel(`room-${couple.id}`)
+          .channel(`room-chat-${couple.id}`)
           .on(
             'postgres_changes',
             {
@@ -149,12 +223,21 @@ export default function ChatTabScreen() {
                   prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
                 );
 
-                if (
-                  incoming.sender_name !== profile.myName &&
-                  incoming.message_type !== 'TEXT'
-                ) {
-                  const emoji = incoming.message_type === 'POKE' ? '👉' : '💖';
-                  triggerSpringBurst(emoji, `${incoming.sender_name}: ${incoming.text ?? ''}`);
+                const isFromPartner = uid
+                  ? incoming.sender_id !== uid
+                  : incoming.sender_name !== profile.myName;
+
+                if (isFromPartner) {
+                  if (incoming.message_type !== 'TEXT') {
+                    const emoji = incoming.message_type === 'POKE' ? '👉' : '💖';
+                    triggerSpringBurst(
+                      emoji,
+                      `${incoming.sender_name}: ${incoming.text ?? ''}`
+                    );
+                  }
+                  if (isChatScreenFocused()) {
+                    void markUnreadFromPartnerAsRead(couple.id, uid, profile.myName);
+                  }
                 }
               } else if (payload.eventType === 'UPDATE') {
                 const updated = payload.new as ChatMessage;
@@ -181,6 +264,18 @@ export default function ChatTabScreen() {
               setStats(payload.new as CoupleStats);
             }
           )
+          .on(
+            'postgres_changes',
+            {
+              event: '*',
+              schema: 'public',
+              table: 'couple_members',
+              filter: `couple_id=eq.${couple.id}`,
+            },
+            () => {
+              void fetchMembers(couple.id);
+            }
+          )
           .subscribe();
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Gagal memuat ruang chat';
@@ -198,7 +293,75 @@ export default function ChatTabScreen() {
         supabase.removeChannel(realtimeChannel);
       }
     };
-  }, [profile.coupleCode, profile.myName, triggerSpringBurst]);
+  }, [
+    profile.coupleCode,
+    profile.myName,
+    fetchMembers,
+    markUnreadFromPartnerAsRead,
+    triggerSpringBurst,
+  ]);
+
+  const myMember = useMemo(
+    () => members.find((m) => m.user_id === myUserId) ?? null,
+    [members, myUserId]
+  );
+
+  const partnerMember = useMemo(
+    () => members.find((m) => m.user_id !== myUserId) ?? null,
+    [members, myUserId]
+  );
+
+  const myAvatarUrl = myMember?.avatar_url ?? null;
+  const partnerAvatarUrl = partnerMember?.avatar_url ?? null;
+
+  const handlePickAndUploadAvatar = async () => {
+    if (!stats || !myUserId || uploadingAvatar) return;
+
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) {
+      Alert.alert('Izin Galeri Diperlukan', 'Izinkan galeri untuk memilih foto profil.');
+      return;
+    }
+
+    const res = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsEditing: true,
+      aspect: [1, 1],
+      quality: 1,
+    });
+    if (res.canceled || res.assets.length === 0) return;
+
+    setUploadingAvatar(true);
+    try {
+      const avatarUrl = await compressAndUploadAvatar(
+        res.assets[0].uri,
+        stats.id,
+        myUserId
+      );
+
+      const { error } = await supabase
+        .from('couple_members')
+        .update({
+          display_name: profile.myName,
+          avatar_url: avatarUrl,
+        })
+        .eq('couple_id', stats.id)
+        .eq('user_id', myUserId);
+
+      if (error) throw error;
+
+      await supabase.auth.updateUser({
+        data: { avatar_url: avatarUrl },
+      });
+
+      await fetchMembers(stats.id);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengunggah foto profil.';
+      Alert.alert('Foto Profil', msg);
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
 
   const handleSendMessage = async (
     rawText: string,
@@ -212,28 +375,56 @@ export default function ChatTabScreen() {
     setShowQuickBar(false);
 
     if (type !== 'TEXT') {
-      triggerSpringBurst(burstEmoji ?? '💖', `${trimmed} (+${XP_REWARDS.INTERACTIVE} XP)`);
+      triggerSpringBurst(
+        burstEmoji ?? '💖',
+        `${trimmed} (+${XP_REWARDS.INTERACTIVE} XP)`
+      );
     }
+
+    // Optimistic message dengan status 'pending' (⏳)
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticMsg: ChatMessage = {
+      id: tempId,
+      couple_id: stats.id,
+      sender_id: myUserId,
+      sender_name: profile.myName,
+      text: trimmed,
+      message_type: type,
+      reaction: null,
+      status: 'pending',
+      read_at: null,
+      created_at: new Date().toISOString(),
+    };
+
+    setMessages((prev) => [...prev, optimisticMsg]);
 
     const { data: inserted, error } = await supabase
       .from('messages')
       .insert({
         couple_id: stats.id,
+        sender_id: myUserId,
         sender_name: profile.myName,
         text: trimmed,
         message_type: type,
+        status: 'delivered',
       })
       .select('*')
       .single();
 
     if (error) {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
       Alert.alert('Gagal Mengirim', error.message);
       return;
     }
 
     if (inserted) {
-      const msg = inserted as ChatMessage;
-      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+      const realMsg = inserted as ChatMessage;
+      setMessages((prev) => {
+        const withoutTemp = prev.filter((m) => m.id !== tempId);
+        return withoutTemp.some((m) => m.id === realMsg.id)
+          ? withoutTemp.map((m) => (m.id === realMsg.id ? realMsg : m))
+          : [...withoutTemp, realMsg];
+      });
     }
 
     const xpGain = type === 'TEXT' ? XP_REWARDS.TEXT_CHAT : XP_REWARDS.INTERACTIVE;
@@ -243,7 +434,7 @@ export default function ChatTabScreen() {
 
   const handleSelectReaction = async (emoji: string) => {
     const target = reactionTarget;
-    if (!target) return;
+    if (!target || target.id.startsWith('temp-')) return;
     setReactionTarget(null);
 
     const nextReaction = target.reaction === emoji ? null : emoji;
@@ -275,6 +466,14 @@ export default function ChatTabScreen() {
       partnerName: draftPartnerName,
     });
     setProfile(saved);
+    if (stats && myUserId) {
+      await supabase
+        .from('couple_members')
+        .update({ display_name: saved.myName })
+        .eq('couple_id', stats.id)
+        .eq('user_id', myUserId);
+      await fetchMembers(stats.id);
+    }
     setShowSetupModal(false);
   };
 
@@ -283,6 +482,7 @@ export default function ChatTabScreen() {
   const targetXp = getTargetXp(level);
   const xpRatio = Math.min(1, Math.max(0, currentXp / targetXp));
   const streakDays = stats?.streak_days ?? 0;
+  const shownPartnerName = partnerMember?.display_name || profile.partnerName;
 
   return (
     <KeyboardAvoidingView
@@ -292,7 +492,7 @@ export default function ChatTabScreen() {
     >
       <Tabs.Screen options={{ headerShown: false }} />
 
-      {/* Header Pasangan, Level, Streak & XP Bar */}
+      {/* Header Pasangan, Avatar, Level, Streak & XP Bar */}
       <View style={[styles.header, { paddingTop: insets.top + 10 }]}>
         <View style={styles.headerTopRow}>
           <Pressable
@@ -304,27 +504,27 @@ export default function ChatTabScreen() {
           </Pressable>
 
           <Pressable style={styles.partnerRow} onPress={openProfileModal}>
-            <View style={styles.avatar}>
-              <Text style={styles.avatarText}>
-                {profile.partnerName.slice(0, 1).toUpperCase()}
-              </Text>
-            </View>
+            <AvatarBadge
+              uri={partnerAvatarUrl}
+              fallbackName={shownPartnerName}
+              size={40}
+            />
             <View style={styles.partnerInfo}>
               <Text style={styles.partnerName} numberOfLines={1}>
-                {profile.partnerName}
+                {shownPartnerName}
               </Text>
               <Text style={styles.coupleCodeSub}>
-                Kode: {profile.coupleCode} • Saya: {profile.myName} ✎
+                Kode: {profile.coupleCode} · Foto & Profil ✎
               </Text>
             </View>
           </Pressable>
 
           <View style={styles.badgesRow}>
             <View style={styles.streakBadge}>
-              <Text style={styles.streakText}>🔥 {streakDays} Hari</Text>
+              <Text style={styles.streakText}>🔥 {streakDays}</Text>
             </View>
             <View style={styles.levelBadge}>
-              <Text style={styles.levelText}>Lv. {level}</Text>
+              <Text style={styles.levelText}>Lv.{level}</Text>
             </View>
           </View>
         </View>
@@ -350,21 +550,32 @@ export default function ChatTabScreen() {
           data={messages}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
-          onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
+          onContentSizeChange={() =>
+            listRef.current?.scrollToEnd({ animated: true })
+          }
           ListEmptyComponent={
             <View style={styles.emptyBox}>
               <Text style={styles.emptyText}>
-                Mulai sapa {profile.partnerName} atau kirim Poke untuk dapat XP! 💕
+                Mulai sapa {shownPartnerName} atau kirim Poke untuk dapat XP! 💕
               </Text>
             </View>
           }
-          renderItem={({ item }) => (
-            <MessageBubble
-              item={item}
-              isMine={item.sender_name === profile.myName}
-              onLongPress={() => setReactionTarget(item)}
-            />
-          )}
+          renderItem={({ item }) => {
+            const isMine = myUserId
+              ? item.sender_id
+                ? item.sender_id === myUserId
+                : item.sender_name === profile.myName
+              : item.sender_name === profile.myName;
+
+            return (
+              <MessageBubble
+                item={item}
+                isMine={isMine}
+                avatarUrl={isMine ? myAvatarUrl : partnerAvatarUrl}
+                onLongPress={() => setReactionTarget(item)}
+              />
+            );
+          }}
         />
       )}
 
@@ -384,7 +595,10 @@ export default function ChatTabScreen() {
               <Text style={styles.reactionEmojiText}>{emoji}</Text>
             </Pressable>
           ))}
-          <Pressable onPress={() => setReactionTarget(null)} style={styles.closeReactionBtn}>
+          <Pressable
+            onPress={() => setReactionTarget(null)}
+            style={styles.closeReactionBtn}
+          >
             <Ionicons name="close" size={18} color={Colors.textMuted} />
           </Pressable>
         </View>
@@ -459,7 +673,7 @@ export default function ChatTabScreen() {
         </View>
       )}
 
-      {/* Modal Pengaturan Nama & Kode Pasangan */}
+      {/* Modal Foto Profil & Pengaturan Pasangan */}
       <Modal
         visible={showSetupModal}
         transparent
@@ -468,7 +682,31 @@ export default function ChatTabScreen() {
       >
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Pengaturan Ruang Pasangan</Text>
+            <Text style={styles.modalTitle}>Foto Profil & Ruang Pasangan</Text>
+
+            <View style={styles.avatarEditorRow}>
+              <AvatarBadge
+                uri={myAvatarUrl}
+                fallbackName={profile.myName}
+                size={56}
+              />
+              <Pressable
+                onPress={handlePickAndUploadAvatar}
+                disabled={uploadingAvatar}
+                style={styles.uploadAvatarBtn}
+              >
+                {uploadingAvatar ? (
+                  <ActivityIndicator size="small" color={Colors.primaryDark} />
+                ) : (
+                  <>
+                    <Ionicons name="camera" size={17} color={Colors.primaryDark} />
+                    <Text style={styles.uploadAvatarText}>
+                      {myAvatarUrl ? 'Ganti Foto Profil' : 'Upload Foto Profil'}
+                    </Text>
+                  </>
+                )}
+              </Pressable>
+            </View>
 
             <Text style={styles.fieldLabel}>Nama Panggilan Kamu</Text>
             <TextInput
@@ -522,13 +760,54 @@ export default function ChatTabScreen() {
   );
 }
 
+function AvatarBadge({
+  uri,
+  fallbackName,
+  size,
+}: {
+  uri: string | null;
+  fallbackName: string;
+  size: number;
+}) {
+  if (uri) {
+    return (
+      <Image
+        source={{ uri }}
+        contentFit="cover"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: 1,
+          borderColor: Colors.secondary,
+        }}
+      />
+    );
+  }
+
+  return (
+    <View
+      style={[
+        styles.avatarFallback,
+        { width: size, height: size, borderRadius: size / 2 },
+      ]}
+    >
+      <Text style={[styles.avatarText, { fontSize: Math.round(size * 0.42) }]}>
+        {(fallbackName || '?').slice(0, 1).toUpperCase()}
+      </Text>
+    </View>
+  );
+}
+
 function MessageBubble({
   item,
   isMine,
+  avatarUrl,
   onLongPress,
 }: {
   item: ChatMessage;
   isMine: boolean;
+  avatarUrl: string | null;
   onLongPress: () => void;
 }) {
   const isInteractive = item.message_type !== 'TEXT';
@@ -550,54 +829,107 @@ function MessageBubble({
     minute: '2-digit',
   });
 
+  const deliveryStatus = item.status ?? 'delivered';
+
   return (
     <Animated.View
       style={[
-        styles.msgRow,
-        isMine ? styles.msgRowMine : styles.msgRowPartner,
+        styles.msgOuterRow,
+        isMine ? styles.msgOuterMine : styles.msgOuterPartner,
         isInteractive && { transform: [{ scale: popAnim }] },
       ]}
     >
-      <Pressable
-        onLongPress={onLongPress}
-        delayLongPress={220}
+      {!isMine && (
+        <View style={styles.bubbleAvatarLeft}>
+          <AvatarBadge
+            uri={avatarUrl}
+            fallbackName={item.sender_name}
+            size={28}
+          />
+        </View>
+      )}
+
+      <View
         style={[
-          styles.bubble,
-          isInteractive
-            ? styles.bubbleInteractive
-            : isMine
-              ? styles.bubbleMine
-              : styles.bubblePartner,
+          styles.bubbleCol,
+          isMine ? styles.bubbleColMine : styles.bubbleColPartner,
         ]}
       >
-        {!isMine && <Text style={styles.senderTag}>{item.sender_name}</Text>}
-        <Text
+        <Pressable
+          onLongPress={onLongPress}
+          delayLongPress={220}
           style={[
-            styles.msgText,
+            styles.bubble,
             isInteractive
-              ? styles.msgTextInteractive
+              ? styles.bubbleInteractive
               : isMine
-                ? styles.msgTextMine
-                : styles.msgTextPartner,
+                ? styles.bubbleMine
+                : styles.bubblePartner,
           ]}
         >
-          {item.text}
-        </Text>
-        <Text
-          style={[
-            styles.timeText,
-            isMine && !isInteractive ? styles.timeTextMine : styles.timeTextPartner,
-          ]}
-        >
-          {timeStr}
-        </Text>
-      </Pressable>
+          {!isMine && <Text style={styles.senderTag}>{item.sender_name}</Text>}
+          <Text
+            style={[
+              styles.msgText,
+              isInteractive
+                ? styles.msgTextInteractive
+                : isMine
+                  ? styles.msgTextMine
+                  : styles.msgTextPartner,
+            ]}
+          >
+            {item.text}
+          </Text>
 
-      {item.reaction ? (
-        <Pressable onLongPress={onLongPress} style={styles.reactionPill}>
-          <Text style={styles.reactionPillText}>{item.reaction}</Text>
+          <View style={styles.metaFooter}>
+            <Text
+              style={[
+                styles.timeText,
+                isMine && !isInteractive
+                  ? styles.timeTextMine
+                  : styles.timeTextPartner,
+              ]}
+            >
+              {timeStr}
+            </Text>
+
+            {isMine && (
+              <Text
+                style={[
+                  styles.tickText,
+                  deliveryStatus === 'pending'
+                    ? styles.tickPending
+                    : deliveryStatus === 'read'
+                      ? isInteractive
+                        ? styles.tickReadOnLight
+                        : styles.tickReadOnMine
+                      : isInteractive
+                        ? styles.tickDeliveredOnLight
+                        : styles.tickDeliveredOnMine,
+                ]}
+              >
+                {deliveryStatus === 'pending' ? '⏳' : '✓✓'}
+              </Text>
+            )}
+          </View>
         </Pressable>
-      ) : null}
+
+        {item.reaction ? (
+          <Pressable onLongPress={onLongPress} style={styles.reactionPill}>
+            <Text style={styles.reactionPillText}>{item.reaction}</Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {isMine && (
+        <View style={styles.bubbleAvatarRight}>
+          <AvatarBadge
+            uri={avatarUrl}
+            fallbackName={item.sender_name}
+            size={28}
+          />
+        </View>
+      )}
     </Animated.View>
   );
 }
@@ -606,7 +938,7 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: Colors.background },
   header: {
     backgroundColor: Colors.surface,
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingBottom: 10,
     borderBottomWidth: 1,
     borderBottomColor: Colors.border,
@@ -625,34 +957,38 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginRight: 8,
   },
-  partnerRow: { flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 },
-  avatar: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+  partnerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: 8,
+  },
+  avatarFallback: {
     backgroundColor: Colors.primaryLight,
+    borderWidth: 1,
+    borderColor: Colors.secondary,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  avatarText: { fontSize: 17, fontWeight: '700', color: Colors.primaryDark },
+  avatarText: { fontWeight: '700', color: Colors.primaryDark },
   partnerInfo: { marginLeft: 10, flex: 1 },
-  partnerName: { fontSize: 16, fontWeight: '700', color: Colors.text },
+  partnerName: { fontSize: 15.5, fontWeight: '700', color: Colors.text },
   coupleCodeSub: { fontSize: 11, color: Colors.textMuted, marginTop: 1 },
-  badgesRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  badgesRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   streakBadge: {
     backgroundColor: Colors.primaryLight,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 99,
+  },
+  streakText: { fontSize: 11.5, fontWeight: '700', color: Colors.primaryDark },
+  levelBadge: {
+    backgroundColor: Colors.primary,
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 99,
   },
-  streakText: { fontSize: 12, fontWeight: '700', color: Colors.primaryDark },
-  levelBadge: {
-    backgroundColor: Colors.primary,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 99,
-  },
-  levelText: { fontSize: 12, fontWeight: '700', color: Colors.white },
+  levelText: { fontSize: 11.5, fontWeight: '700', color: Colors.white },
   xpRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8, gap: 8 },
   xpTrack: {
     flex: 1,
@@ -664,14 +1000,22 @@ const styles = StyleSheet.create({
   xpFill: { height: '100%', backgroundColor: Colors.primary, borderRadius: 99 },
   xpLabel: { fontSize: 11, fontWeight: '600', color: Colors.textMuted },
   centerBox: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  listContent: { paddingHorizontal: 14, paddingVertical: 12, gap: 10 },
+  listContent: { paddingHorizontal: 12, paddingVertical: 12, gap: 11 },
   emptyBox: { paddingVertical: 48, alignItems: 'center' },
   emptyText: { fontSize: 13, color: Colors.textMuted, textAlign: 'center' },
-  msgRow: { width: '100%' },
-  msgRowMine: { alignItems: 'flex-end' },
-  msgRowPartner: { alignItems: 'flex-start' },
+  msgOuterRow: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+  },
+  msgOuterMine: { justifyContent: 'flex-end' },
+  msgOuterPartner: { justifyContent: 'flex-start' },
+  bubbleAvatarLeft: { marginRight: 7, marginBottom: 2 },
+  bubbleAvatarRight: { marginLeft: 7, marginBottom: 2 },
+  bubbleCol: { maxWidth: '76%' },
+  bubbleColMine: { alignItems: 'flex-end' },
+  bubbleColPartner: { alignItems: 'flex-start' },
   bubble: {
-    maxWidth: '78%',
     paddingHorizontal: 13,
     paddingVertical: 9,
     borderRadius: 18,
@@ -688,14 +1032,32 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.secondary,
   },
-  senderTag: { fontSize: 11, fontWeight: '700', color: Colors.primary, marginBottom: 2 },
+  senderTag: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: Colors.primary,
+    marginBottom: 2,
+  },
   msgText: { fontSize: 15, lineHeight: 20 },
   msgTextMine: { color: Colors.white },
   msgTextPartner: { color: Colors.text },
   msgTextInteractive: { color: Colors.primaryDark, fontWeight: '600' },
-  timeText: { fontSize: 10, alignSelf: 'flex-end', marginTop: 3 },
-  timeTextMine: { color: 'rgba(255,255,255,0.75)' },
+  metaFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-end',
+    gap: 4,
+    marginTop: 3,
+  },
+  timeText: { fontSize: 10 },
+  timeTextMine: { color: 'rgba(255,255,255,0.78)' },
   timeTextPartner: { color: Colors.textMuted },
+  tickText: { fontSize: 11, fontWeight: '800' },
+  tickPending: { fontSize: 10 },
+  tickDeliveredOnMine: { color: 'rgba(255,255,255,0.58)' },
+  tickDeliveredOnLight: { color: '#9CA3AF' },
+  tickReadOnMine: { color: '#BAE6FD' },
+  tickReadOnLight: { color: '#2563EB' },
   reactionPill: {
     marginTop: 2,
     backgroundColor: Colors.surface,
@@ -787,7 +1149,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   burstCard: {
-    backgroundColor: 'rgba(255, 228, 230, 0.96)',
+    backgroundColor: 'rgba(252, 236, 239, 0.96)',
     paddingHorizontal: 24,
     paddingVertical: 16,
     borderRadius: 24,
@@ -806,7 +1168,7 @@ const styles = StyleSheet.create({
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    backgroundColor: 'rgba(59,43,46,0.45)',
     justifyContent: 'center',
     padding: 20,
   },
@@ -814,8 +1176,28 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.surface,
     borderRadius: 20,
     padding: 20,
+    borderWidth: 1,
+    borderColor: Colors.border,
   },
   modalTitle: { fontSize: 17, fontWeight: '700', color: Colors.text, marginBottom: 12 },
+  avatarEditorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginBottom: 8,
+  },
+  uploadAvatarBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: Colors.primaryLight,
+    borderWidth: 1,
+    borderColor: Colors.secondary,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 12,
+  },
+  uploadAvatarText: { fontSize: 13, fontWeight: '700', color: Colors.primaryDark },
   fieldLabel: { fontSize: 12, fontWeight: '600', color: Colors.textMuted, marginTop: 8 },
   modalInput: {
     marginTop: 4,

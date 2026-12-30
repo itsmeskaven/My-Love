@@ -21,19 +21,14 @@ import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
 import { CoupleStats, MemoryItem } from '@/types/models';
 import {
-  compressAndUploadImage,
-  MEDIA_PICKER_OPTIONS,
-  uploadCompressedVideo,
+  MULTI_MEDIA_PICKER_OPTIONS,
+  PickedMediaItem,
+  uploadMultipleMemories,
 } from '@/utils/mediaCompressor';
 
 const SCREEN_WIDTH = Dimensions.get('window').width;
 const GRID_GAP = 4;
 const CELL_SIZE = (SCREEN_WIDTH - GRID_GAP * 4) / 3;
-
-interface PendingSelection {
-  uri: string;
-  isVideo: boolean;
-}
 
 function VideoPreviewPlayer({ url }: { url: string }) {
   const player = useVideoPlayer(url, (p) => {
@@ -58,10 +53,14 @@ export default function MemoriesTabScreen() {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const [pendingMedia, setPendingMedia] = useState<PendingSelection | null>(null);
+  const [pendingBatch, setPendingBatch] = useState<PickedMediaItem[]>([]);
   const [captionDraft, setCaptionDraft] = useState('');
   const [uploading, setUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStatus, setUploadStatus] = useState({
+    current: 0,
+    total: 0,
+    filePct: 0,
+  });
 
   const [selectedMemory, setSelectedMemory] = useState<MemoryItem | null>(null);
 
@@ -143,42 +142,48 @@ export default function MemoriesTabScreen() {
       return;
     }
 
-    const result = await ImagePicker.launchImageLibraryAsync(MEDIA_PICKER_OPTIONS);
+    const result = await ImagePicker.launchImageLibraryAsync(
+      MULTI_MEDIA_PICKER_OPTIONS
+    );
     if (result.canceled || result.assets.length === 0) return;
 
-    const asset = result.assets[0];
-    const isVideo =
-      asset.type === 'video' || Boolean(asset.mimeType?.startsWith('video/'));
+    const picked: PickedMediaItem[] = result.assets.map((asset) => ({
+      uri: asset.uri,
+      isVideo:
+        asset.type === 'video' || Boolean(asset.mimeType?.startsWith('video/')),
+    }));
 
     setCaptionDraft('');
-    setPendingMedia({
-      uri: asset.uri,
-      isVideo,
-    });
+    setPendingBatch(picked);
   };
 
   const handleConfirmUpload = async () => {
-    if (!pendingMedia || !couple || uploading) return;
+    if (pendingBatch.length === 0 || !couple || uploading) return;
 
-    const target = pendingMedia;
+    const batch = [...pendingBatch];
     const caption = captionDraft.trim() || null;
-    setPendingMedia(null);
+    setPendingBatch([]);
     setUploading(true);
-    setUploadProgress(5);
+    setUploadStatus({ current: 1, total: batch.length, filePct: 5 });
 
     try {
-      const publicUrl = target.isVideo
-        ? await uploadCompressedVideo(target.uri, couple.id, setUploadProgress)
-        : await compressAndUploadImage(target.uri, couple.id, setUploadProgress);
+      const uploadedList = await uploadMultipleMemories(
+        batch,
+        couple.id,
+        (current, total, filePct) => {
+          setUploadStatus({ current, total, filePct });
+        }
+      );
 
-      const { error } = await supabase.from('memories').insert({
+      const rows = uploadedList.map((u) => ({
         couple_id: couple.id,
-        media_url: publicUrl,
-        is_video: target.isVideo,
+        media_url: u.publicUrl,
+        is_video: u.isVideo,
         caption,
         uploaded_by: myName,
-      });
+      }));
 
+      const { error } = await supabase.from('memories').insert(rows);
       if (error) throw error;
 
       await fetchMemories(couple.id);
@@ -187,7 +192,7 @@ export default function MemoriesTabScreen() {
       Alert.alert('Upload Gagal', msg);
     } finally {
       setUploading(false);
-      setUploadProgress(0);
+      setUploadStatus({ current: 0, total: 0, filePct: 0 });
       setCaptionDraft('');
     }
   };
@@ -207,19 +212,31 @@ export default function MemoriesTabScreen() {
     ]);
   };
 
+  const overallPercent =
+    uploadStatus.total > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (((uploadStatus.current - 1) * 100 + uploadStatus.filePct) /
+              (uploadStatus.total * 100)) *
+              100
+          )
+        )
+      : 0;
+
   return (
     <View style={styles.screen}>
-      {/* Banner Progress Upload */}
+      {/* Banner Progress Multiple Upload */}
       {uploading && (
         <View style={styles.uploadBanner}>
           <View style={styles.uploadRow}>
             <ActivityIndicator size="small" color={Colors.primary} />
             <Text style={styles.uploadText}>
-              Mengunggah... {uploadProgress > 0 ? `${uploadProgress}%` : ''}
+              Mengunggah {uploadStatus.current}/{uploadStatus.total}... ({overallPercent}%)
             </Text>
           </View>
           <View style={styles.progressTrack}>
-            <View style={[styles.progressFill, { width: `${uploadProgress}%` }]} />
+            <View style={[styles.progressFill, { width: `${overallPercent}%` }]} />
           </View>
         </View>
       )}
@@ -240,7 +257,7 @@ export default function MemoriesTabScreen() {
               <Ionicons name="images-outline" size={38} color={Colors.primary} />
               <Text style={styles.emptyTitle}>Belum ada foto atau video</Text>
               <Text style={styles.emptySub}>
-                Tekan tombol + di kanan bawah untuk menyimpan kenangan berdua tanpa batas durasi.
+                Tekan tombol + di kanan bawah untuk memilih banyak foto & video sekaligus tanpa batas ukuran/durasi.
               </Text>
             </View>
           }
@@ -281,22 +298,26 @@ export default function MemoriesTabScreen() {
         <Ionicons name="add" size={28} color={Colors.white} />
       </Pressable>
 
-      {/* Modal Input Caption Sebelum Upload */}
+      {/* Modal Konfirmasi & Caption Multiple Upload */}
       <Modal
-        visible={Boolean(pendingMedia)}
+        visible={pendingBatch.length > 0}
         transparent
         animationType="fade"
-        onRequestClose={() => setPendingMedia(null)}
+        onRequestClose={() => setPendingBatch([])}
       >
         <View style={styles.modalBg}>
           <View style={styles.captionCard}>
             <Text style={styles.modalTitle}>
-              {pendingMedia?.isVideo ? 'Unggah Video Kenangan' : 'Unggah Foto Kenangan'}
+              Unggah {pendingBatch.length} Media Kenangan
+            </Text>
+            <Text style={styles.batchSummary}>
+              {pendingBatch.filter((i) => !i.isVideo).length} Foto ·{' '}
+              {pendingBatch.filter((i) => i.isVideo).length} Video dipilih
             </Text>
             <TextInput
               value={captionDraft}
               onChangeText={setCaptionDraft}
-              placeholder="Tulis cerita singkat momen ini... (opsional)"
+              placeholder="Tulis caption bersama untuk momen ini... (opsional)"
               placeholderTextColor={Colors.textMuted}
               multiline
               maxLength={250}
@@ -304,14 +325,16 @@ export default function MemoriesTabScreen() {
             />
             <View style={styles.modalActions}>
               <Pressable
-                onPress={() => setPendingMedia(null)}
+                onPress={() => setPendingBatch([])}
                 style={styles.cancelBtn}
               >
                 <Text style={styles.cancelText}>Batal</Text>
               </Pressable>
               <Pressable onPress={handleConfirmUpload} style={styles.uploadBtn}>
                 <Ionicons name="cloud-upload-outline" size={17} color={Colors.white} />
-                <Text style={styles.uploadBtnText}>Upload</Text>
+                <Text style={styles.uploadBtnText}>
+                  Upload ({pendingBatch.length})
+                </Text>
               </Pressable>
             </View>
           </View>
@@ -463,7 +486,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
   },
-  modalTitle: { fontSize: 16, fontWeight: '700', color: Colors.text, marginBottom: 10 },
+  modalTitle: { fontSize: 16, fontWeight: '700', color: Colors.text, marginBottom: 4 },
+  batchSummary: { fontSize: 12, color: Colors.primary, fontWeight: '600', marginBottom: 10 },
   captionInput: {
     minHeight: 74,
     borderWidth: 1,

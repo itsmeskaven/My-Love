@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Location from 'expo-location';
 import { Tabs, useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -15,6 +16,24 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView as RawWebView } from 'react-native-webview';
 import type { AndroidWebViewProps } from 'react-native-webview/lib/WebViewTypes';
+import {
+  getOrCreateCoupleStats,
+  loadLocalProfile,
+  LocalCoupleProfile,
+} from '@/lib/coupleSession';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  isLocationSharingActive,
+  saveMyHomeLocation,
+  startSharingLocation,
+  stopSharingLocation,
+} from '@/services/locationTracker';
+import {
+  calculateHaversineMeters,
+  HOME_GEOFENCE_METERS,
+} from '@/services/notifications';
+import { Colors } from '@/theme/colors';
+import { CoupleStats, UserLocation } from '@/types/models';
 
 interface MapWebViewHandle {
   injectJavaScript: (script: string) => void;
@@ -28,39 +47,6 @@ type MapWebViewProps = AndroidWebViewProps & {
 const MapWebView = RawWebView as unknown as React.ComponentType<
   MapWebViewProps & React.RefAttributes<MapWebViewHandle>
 >;
-import {
-  getOrCreateCoupleStats,
-  loadLocalProfile,
-  LocalCoupleProfile,
-} from '@/lib/coupleSession';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
-import {
-  isLocationSharingActive,
-  startSharingLocation,
-  stopSharingLocation,
-} from '@/services/locationTracker';
-import { Colors } from '@/theme/colors';
-import { CoupleStats, UserLocation } from '@/types/models';
-
-function calculateHaversineMeters(
-  lat1: number,
-  lon1: number,
-  lat2: number,
-  lon2: number
-): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6_371_000; // radius bumi (meter)
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) *
-      Math.cos(toRad(lat2)) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
 
 function formatDistance(meters: number | null): string {
   if (meters == null || Number.isNaN(meters)) return '-';
@@ -70,17 +56,20 @@ function formatDistance(meters: number | null): string {
 
 function formatRelativeTime(isoDate?: string | null): string {
   if (!isoDate) return 'Belum ada lokasi';
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(isoDate).getTime()) / 1000));
+  const diffSec = Math.max(
+    0,
+    Math.floor((Date.now() - new Date(isoDate).getTime()) / 1000)
+  );
   if (diffSec < 30) return 'Baru saja';
   if (diffSec < 60) return `${diffSec} detik yang lalu`;
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin} menit yang lalu`;
   const diffHour = Math.floor(diffMin / 60);
   if (diffHour < 24) return `${diffHour} jam yang lalu`;
-  const diffDay = Math.floor(diffHour / 24);
-  return `${diffDay} hari yang lalu`;
+  return `${Math.floor(diffHour / 24)} hari yang lalu`;
 }
 
+// Tampilan peta standar selalu tampil (tanpa Satellite View), mendukung pin rumah & radius 50m
 const LEAFLET_HTML = `<!DOCTYPE html>
 <html>
 <head>
@@ -105,6 +94,7 @@ const LEAFLET_HTML = `<!DOCTYPE html>
     }
     .pin-me { background: #2563EB; }
     .pin-partner { background: #E15B78; }
+    .pin-home { background: #0D9488; font-size: 10px; padding: 3px 8px; }
     .pin-paused { opacity: 0.65; }
     .pin-stem {
       width: 12px; height: 12px; border-radius: 50%; margin-top: 3px;
@@ -113,27 +103,17 @@ const LEAFLET_HTML = `<!DOCTYPE html>
     .popup-box { min-width: 145px; line-height: 1.45; color: #3B2B2E; }
     .popup-title { font-weight: 800; font-size: 13px; margin-bottom: 3px; }
     .popup-meta { font-size: 11px; color: #6B5B60; }
-    .layer-pill {
-      position: absolute; right: 12px; bottom: 92px; z-index: 1000;
-      background: rgba(255,255,255,0.95); border: 1px solid #F5E1E4;
-      border-radius: 12px; padding: 7px 10px; font-size: 11px; font-weight: 700;
-      color: #3B2B2E; box-shadow: 0 2px 8px rgba(0,0,0,0.12);
-    }
     .leaflet-control-zoom {
       border: 1px solid #F5E1E4 !important; border-radius: 12px !important;
       overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.12) !important;
       margin-bottom: 18px !important; margin-right: 12px !important;
     }
-    .leaflet-control-zoom a {
-      color: #3B2B2E !important; font-weight: 700 !important;
-    }
+    .leaflet-control-zoom a { color: #3B2B2E !important; font-weight: 700 !important; }
     .leaflet-control-attribution { font-size: 9px !important; background: rgba(255,255,255,0.75) !important; }
   </style>
 </head>
 <body>
   <div id="map"></div>
-  <button id="layerBtn" class="layer-pill" onclick="window.cycleLayer()">🗺️ Peta Jalan</button>
-
   <script>
     function bootLeaflet() {
       if (typeof L === 'undefined') return;
@@ -145,57 +125,58 @@ const LEAFLET_HTML = `<!DOCTYPE html>
         touchZoom: true,
         doubleClickZoom: true,
         scrollWheelZoom: true
-      }).setView([-6.200000, 106.816666], 13);
+      }).setView([-6.200000, 106.816666], 14);
 
       L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-      const layers = [
-        {
-          label: '🗺️ Peta Jalan',
-          layer: L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-            subdomains: 'abcd',
-            maxZoom: 20,
-            attribution: '&copy; OpenStreetMap &copy; CARTO'
-          })
-        },
-        {
-          label: '🏙️ OpenStreetMap',
-          layer: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      // Peta jalan standar selalu tampil (CartoDB Voyager + fallback OpenStreetMap)
+      const standardLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+        subdomains: 'abcd',
+        maxZoom: 20,
+        attribution: '&copy; OpenStreetMap'
+      });
+      let osmFallbackAdded = false;
+      standardLayer.on('tileerror', function() {
+        if (!osmFallbackAdded) {
+          osmFallbackAdded = true;
+          L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
             maxZoom: 19,
             attribution: '&copy; OpenStreetMap'
-          })
-        },
-        {
-          label: '🛰️ Satelit',
-          layer: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-            maxZoom: 19,
-            attribution: '&copy; Esri'
-          })
+          }).addTo(map);
         }
-      ];
-
-      let activeLayerIdx = 0;
-      layers[0].layer.addTo(map);
-
-      window.cycleLayer = function() {
-        map.removeLayer(layers[activeLayerIdx].layer);
-        activeLayerIdx = (activeLayerIdx + 1) % layers.length;
-        layers[activeLayerIdx].layer.addTo(map);
-        document.getElementById('layerBtn').innerText = layers[activeLayerIdx].label;
-      };
+      });
+      standardLayer.addTo(map);
 
       let meMarker = null;
       let partnerMarker = null;
+      let meHomeMarker = null;
+      let meHomeCircle = null;
+      let partnerHomeMarker = null;
+      let partnerHomeCircle = null;
       let pairLine = null;
       let didInitialFit = false;
+      let pickHomeEnabled = false;
+
+      window.setPickHomeMode = function(enabled) {
+        pickHomeEnabled = !!enabled;
+      };
+
+      map.on('click', function(e) {
+        if (!pickHomeEnabled) return;
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'MAP_TAP_HOME',
+            lat: e.latlng.lat,
+            lng: e.latlng.lng
+          }));
+        }
+      });
 
       function esc(str) {
         return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       }
 
-      function buildIcon(label, isPartner, isSharing) {
-        const cls = isPartner ? 'pin-partner' : 'pin-me';
-        const dotColor = isPartner ? '#E15B78' : '#2563EB';
+      function buildIcon(label, cls, dotColor, isSharing) {
         const pauseCls = isSharing === false ? 'pin-paused' : '';
         return L.divIcon({
           className: '',
@@ -212,11 +193,12 @@ const LEAFLET_HTML = `<!DOCTYPE html>
         const name = esc(loc.display_name || fallbackName);
         const bat = loc.battery_level != null ? loc.battery_level + '%' : '--%';
         const status = loc.is_sharing === false ? 'Dijeda' : 'Aktif berbagi';
-        const timeStr = loc.updated_at ? new Date(loc.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-';
+        const homeStatus = loc.home_lat != null ? (loc.is_at_home ? '🏠 Di Rumah (≤50m)' : '🚗 Di Luar Rumah') : 'Belum disetel';
         return '<div class="popup-box">' +
                '<div class="popup-title">' + (isPartner ? '❤️ ' : '📍 ') + name + '</div>' +
                '<div class="popup-meta">🔋 Baterai: <b>' + bat + '</b></div>' +
-               '<div class="popup-meta">📡 Status: ' + status + ' (' + timeStr + ')</div>' +
+               '<div class="popup-meta">🏡 Rumah: ' + homeStatus + '</div>' +
+               '<div class="popup-meta">📡 Status: ' + status + '</div>' +
                '</div>';
       }
 
@@ -227,7 +209,7 @@ const LEAFLET_HTML = `<!DOCTYPE html>
           const latlng = [me.latitude, me.longitude];
           pts.push(latlng);
           const batTag = me.battery_level != null ? ' • ' + me.battery_level + '%' : '';
-          const icon = buildIcon('📍 ' + (me.display_name || 'Saya') + batTag, false, me.is_sharing);
+          const icon = buildIcon('📍 ' + (me.display_name || 'Saya') + batTag, 'pin-me', '#2563EB', me.is_sharing);
           const popupHtml = buildPopupHtml(me, 'Saya', false);
           if (!meMarker) {
             meMarker = L.marker(latlng, { icon }).addTo(map).bindPopup(popupHtml);
@@ -238,11 +220,24 @@ const LEAFLET_HTML = `<!DOCTYPE html>
           }
         }
 
+        if (me && typeof me.home_lat === 'number' && typeof me.home_lng === 'number') {
+          const hLatLng = [me.home_lat, me.home_lng];
+          const hIcon = buildIcon('🏠 Rumah ' + (me.display_name || 'Saya'), 'pin-home', '#0D9488', true);
+          if (!meHomeMarker) {
+            meHomeMarker = L.marker(hLatLng, { icon: hIcon }).addTo(map);
+            meHomeCircle = L.circle(hLatLng, { radius: 50, color: '#2563EB', fillColor: '#93C5FD', fillOpacity: 0.2, weight: 1.5 }).addTo(map);
+          } else {
+            meHomeMarker.setLatLng(hLatLng);
+            meHomeMarker.setIcon(hIcon);
+            meHomeCircle.setLatLng(hLatLng);
+          }
+        }
+
         if (partner && typeof partner.latitude === 'number' && typeof partner.longitude === 'number') {
           const latlng = [partner.latitude, partner.longitude];
           pts.push(latlng);
           const batTag = partner.battery_level != null ? ' • ' + partner.battery_level + '%' : '';
-          const icon = buildIcon('❤️ ' + (partner.display_name || 'Pasangan') + batTag, true, partner.is_sharing);
+          const icon = buildIcon('❤️ ' + (partner.display_name || 'Pasangan') + batTag, 'pin-partner', '#E15B78', partner.is_sharing);
           const popupHtml = buildPopupHtml(partner, 'Pasangan', true);
           if (!partnerMarker) {
             partnerMarker = L.marker(latlng, { icon }).addTo(map).bindPopup(popupHtml);
@@ -250,6 +245,19 @@ const LEAFLET_HTML = `<!DOCTYPE html>
             partnerMarker.setLatLng(latlng);
             partnerMarker.setIcon(icon);
             partnerMarker.setPopupContent(popupHtml);
+          }
+        }
+
+        if (partner && typeof partner.home_lat === 'number' && typeof partner.home_lng === 'number') {
+          const phLatLng = [partner.home_lat, partner.home_lng];
+          const phIcon = buildIcon('🏠 Rumah ' + (partner.display_name || 'Pasangan'), 'pin-home', '#E15B78', true);
+          if (!partnerHomeMarker) {
+            partnerHomeMarker = L.marker(phLatLng, { icon: phIcon }).addTo(map);
+            partnerHomeCircle = L.circle(phLatLng, { radius: 50, color: '#E15B78', fillColor: '#F9A8D4', fillOpacity: 0.22, weight: 1.5 }).addTo(map);
+          } else {
+            partnerHomeMarker.setLatLng(phLatLng);
+            partnerHomeMarker.setIcon(phIcon);
+            partnerHomeCircle.setLatLng(phLatLng);
           }
         }
 
@@ -285,17 +293,6 @@ const LEAFLET_HTML = `<!DOCTYPE html>
         }
       };
 
-      window.fitBothMarkers = function() {
-        const pts = [];
-        if (meMarker) pts.push(meMarker.getLatLng());
-        if (partnerMarker) pts.push(partnerMarker.getLatLng());
-        if (pts.length === 2) {
-          map.fitBounds(pts, { padding: [65, 65], maxZoom: 16 });
-        } else if (pts.length === 1) {
-          map.flyTo(pts[0], 15);
-        }
-      };
-
       setTimeout(function() { map.invalidateSize(); }, 200);
 
       if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
@@ -326,11 +323,12 @@ export default function LocationTabScreen() {
   const [locations, setLocations] = useState<Record<string, UserLocation>>({});
   const [isSharing, setIsSharing] = useState(false);
   const [toggling, setToggling] = useState(false);
+  const [savingHome, setSavingHome] = useState(false);
+  const [pickHomeMode, setPickHomeMode] = useState(false);
   const [loading, setLoading] = useState(true);
   const [mapReady, setMapReady] = useState(false);
   const [, setClockTick] = useState(0);
 
-  // Refresh teks relatif ("1 menit yang lalu") setiap 30 detik
   useEffect(() => {
     const timer = setInterval(() => setClockTick((n) => n + 1), 30_000);
     return () => clearInterval(timer);
@@ -342,6 +340,20 @@ export default function LocationTabScreen() {
       isLocationSharingActive().then(setIsSharing);
     }, [])
   );
+
+  const reloadLocations = useCallback(async (coupleId: string) => {
+    const { data } = await supabase
+      .from('user_locations')
+      .select('*')
+      .eq('couple_id', coupleId);
+    if (data) {
+      const mapped: Record<string, UserLocation> = {};
+      for (const row of data as UserLocation[]) {
+        mapped[row.user_id] = row;
+      }
+      setLocations(mapped);
+    }
+  }, []);
 
   useEffect(() => {
     if (!isSupabaseConfigured) {
@@ -363,20 +375,7 @@ export default function LocationTabScreen() {
         if (!active) return;
         setMyUserId(userRes.user?.id ?? null);
         setCouple(coupleStats);
-
-        const { data: rows, error } = await supabase
-          .from('user_locations')
-          .select('*')
-          .eq('couple_id', coupleStats.id);
-
-        if (error) throw error;
-        if (!active) return;
-
-        const mapped: Record<string, UserLocation> = {};
-        for (const row of (rows as UserLocation[]) ?? []) {
-          mapped[row.user_id] = row;
-        }
-        setLocations(mapped);
+        await reloadLocations(coupleStats.id);
 
         channel = supabase
           .channel(`locations-${coupleStats.id}`)
@@ -419,7 +418,7 @@ export default function LocationTabScreen() {
       active = false;
       if (channel) supabase.removeChannel(channel);
     };
-  }, [profile.coupleCode]);
+  }, [profile.coupleCode, reloadLocations]);
 
   const myLocation = useMemo(
     () => (myUserId ? locations[myUserId] ?? null : null),
@@ -442,14 +441,119 @@ export default function LocationTabScreen() {
     );
   }, [myLocation, partnerLocation]);
 
-  // Sinkronkan koordinat ke WebView Leaflet tanpa reload halaman
+  const partnerHomeDistance = useMemo(() => {
+    if (
+      !partnerLocation ||
+      partnerLocation.home_lat == null ||
+      partnerLocation.home_lng == null
+    ) {
+      return null;
+    }
+    return calculateHaversineMeters(
+      partnerLocation.latitude,
+      partnerLocation.longitude,
+      partnerLocation.home_lat,
+      partnerLocation.home_lng
+    );
+  }, [partnerLocation]);
+
   useEffect(() => {
     if (!mapReady || Platform.OS === 'web') return;
-    const payloadJs = `window.updateMarkers && window.updateMarkers(${JSON.stringify(
-      myLocation
-    )}, ${JSON.stringify(partnerLocation)}); true;`;
-    webViewRef.current?.injectJavaScript(payloadJs);
+    webViewRef.current?.injectJavaScript(
+      `window.updateMarkers && window.updateMarkers(${JSON.stringify(
+        myLocation
+      )}, ${JSON.stringify(partnerLocation)}); true;`
+    );
   }, [mapReady, myLocation, partnerLocation]);
+
+  useEffect(() => {
+    if (!mapReady || Platform.OS === 'web') return;
+    webViewRef.current?.injectJavaScript(
+      `window.setPickHomeMode && window.setPickHomeMode(${pickHomeMode}); true;`
+    );
+  }, [mapReady, pickHomeMode]);
+
+  const handleSetHomeFromGps = async () => {
+    if (!couple || savingHome) return;
+    setSavingHome(true);
+    try {
+      let lat = myLocation?.latitude;
+      let lng = myLocation?.longitude;
+
+      if (lat == null || lng == null) {
+        const perm = await Location.requestForegroundPermissionsAsync();
+        if (!perm.granted) {
+          throw new Error('Izinkan akses lokasi untuk mengambil titik GPS rumah.');
+        }
+        const pos = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.High,
+        });
+        lat = pos.coords.latitude;
+        lng = pos.coords.longitude;
+      }
+
+      await saveMyHomeLocation({
+        homeLat: lat,
+        homeLng: lng,
+        coupleId: couple.id,
+        displayName: profile.myName,
+        currentLat: lat,
+        currentLng: lng,
+      });
+      await reloadLocations(couple.id);
+      webViewRef.current?.injectJavaScript(
+        `window.focusLocation && window.focusLocation(${lat}, ${lng}, false); true;`
+      );
+      Alert.alert(
+        'Lokasi Rumah Tersimpan 🏠',
+        'Notifikasi otomatis aktif saat kamu/pasangan masuk atau keluar radius 50m dari rumah.'
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan lokasi rumah.';
+      Alert.alert('Set Rumah Gagal', msg);
+    } finally {
+      setSavingHome(false);
+    }
+  };
+
+  const handleWebViewMessage = async (raw: string) => {
+    if (raw === 'MAP_READY') {
+      setMapReady(true);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw) as {
+        type?: string;
+        lat?: number;
+        lng?: number;
+      };
+      if (
+        parsed.type === 'MAP_TAP_HOME' &&
+        typeof parsed.lat === 'number' &&
+        typeof parsed.lng === 'number' &&
+        couple
+      ) {
+        setPickHomeMode(false);
+        setSavingHome(true);
+        await saveMyHomeLocation({
+          homeLat: parsed.lat,
+          homeLng: parsed.lng,
+          coupleId: couple.id,
+          displayName: profile.myName,
+          currentLat: myLocation?.latitude,
+          currentLng: myLocation?.longitude,
+        });
+        await reloadLocations(couple.id);
+        setSavingHome(false);
+        Alert.alert(
+          'Lokasi Rumah Tersimpan 🏠',
+          'Titik rumah pada peta (radius geofence 50m) berhasil disimpan.'
+        );
+      }
+    } catch {
+      setSavingHome(false);
+    }
+  };
 
   const handleFocusPartner = () => {
     if (!partnerLocation) {
@@ -481,21 +585,7 @@ export default function LocationTabScreen() {
           displayName: profile.myName,
         });
         setIsSharing(true);
-
-        // Segarkan baris lokasi saya agar langsung tampil di UI
-        if (couple) {
-          const { data } = await supabase
-            .from('user_locations')
-            .select('*')
-            .eq('couple_id', couple.id);
-          if (data) {
-            const mapped: Record<string, UserLocation> = {};
-            for (const row of data as UserLocation[]) {
-              mapped[row.user_id] = row;
-            }
-            setLocations(mapped);
-          }
-        }
+        if (couple) await reloadLocations(couple.id);
       } else {
         await stopSharingLocation();
         setIsSharing(false);
@@ -512,17 +602,20 @@ export default function LocationTabScreen() {
     }
   };
 
+  const partnerAtHome =
+    partnerHomeDistance != null && partnerHomeDistance <= HOME_GEOFENCE_METERS;
+
   return (
     <View style={styles.screen}>
       <Tabs.Screen options={{ headerShown: false }} />
 
-      {/* Area Peta Penuh */}
+      {/* Area Peta Standar Penuh (Tanpa Satellite View) */}
       <View style={styles.mapContainer}>
         {Platform.OS === 'web' ? (
           <View style={styles.webFallback}>
             <Ionicons name="map" size={40} color={Colors.primary} />
             <Text style={styles.webFallbackText}>
-              Buka di HP Android (APK / Expo Go) untuk peta interaktif & GPS Background.
+              Buka di HP Android untuk peta interaktif & GPS Background.
             </Text>
           </View>
         ) : (
@@ -535,16 +628,12 @@ export default function LocationTabScreen() {
             domStorageEnabled
             mixedContentMode="always"
             nestedScrollEnabled
-            onMessage={(e) => {
-              if (e.nativeEvent.data === 'MAP_READY') {
-                setMapReady(true);
-              }
-            }}
+            onMessage={(e) => void handleWebViewMessage(e.nativeEvent.data)}
             style={styles.webview}
           />
         )}
 
-        {/* Badge Jarak & Tombol Back ke Home Melayang di Atas */}
+        {/* Overlay Atas */}
         <View style={[styles.topOverlay, { top: insets.top + 10 }]}>
           <Pressable style={styles.myPinBtn} onPress={() => router.navigate('/')}>
             <Ionicons name="chevron-back" size={20} color={Colors.primary} />
@@ -553,7 +642,9 @@ export default function LocationTabScreen() {
           <View style={styles.distancePill}>
             <Ionicons name="navigate-circle" size={18} color={Colors.primary} />
             <Text style={styles.distanceText}>
-              Jarak kita: {formatDistance(distanceMeters)}
+              {pickHomeMode
+                ? 'Ketuk titik rumahmu di peta...'
+                : `Jarak kita: ${formatDistance(distanceMeters)}`}
             </Text>
           </View>
 
@@ -567,7 +658,7 @@ export default function LocationTabScreen() {
         </View>
       </View>
 
-      {/* Panel Bawah Minimalis */}
+      {/* Panel Bawah */}
       <View style={styles.bottomCard}>
         <View style={styles.partnerRow}>
           <View style={styles.avatar}>
@@ -592,9 +683,13 @@ export default function LocationTabScreen() {
             </View>
             <Text style={styles.updatedSub}>
               {partnerLocation
-                ? `${partnerLocation.is_sharing ? 'Aktif' : 'Dijeda'} • ${formatRelativeTime(
-                    partnerLocation.updated_at
-                  )}`
+                ? `${
+                    partnerHomeDistance != null
+                      ? partnerAtHome
+                        ? '🏠 Di Rumah · '
+                        : `🚗 ${formatDistance(partnerHomeDistance)} dari rumah · `
+                      : ''
+                  }${formatRelativeTime(partnerLocation.updated_at)}`
                 : 'Menunggu pasangan menyalakan lokasi...'}
             </Text>
           </View>
@@ -620,30 +715,54 @@ export default function LocationTabScreen() {
                   : '--%'}
               </Text>
             </View>
-            <Text style={styles.distanceMini}>{formatDistance(distanceMeters)}</Text>
           </View>
         </View>
 
-        <Pressable
-          onPress={handleFocusPartner}
-          disabled={loading}
-          style={styles.focusBtn}
-        >
-          {loading ? (
-            <ActivityIndicator size="small" color={Colors.white} />
-          ) : (
-            <>
-              <Ionicons name="heart-circle" size={19} color={Colors.white} />
-              <Text style={styles.focusBtnText}>Fokus ke Pasangan</Text>
-            </>
-          )}
-        </Pressable>
+        {/* Baris Fokus Pasangan & Setup Lokasi Rumah (Radius 50m) */}
+        <View style={styles.actionsRow}>
+          <Pressable
+            onPress={handleFocusPartner}
+            disabled={loading}
+            style={styles.focusBtn}
+          >
+            {loading ? (
+              <ActivityIndicator size="small" color={Colors.white} />
+            ) : (
+              <>
+                <Ionicons name="heart-circle" size={18} color={Colors.white} />
+                <Text style={styles.focusBtnText}>Fokus Pasangan</Text>
+              </>
+            )}
+          </Pressable>
+
+          <Pressable
+            onPress={handleSetHomeFromGps}
+            disabled={savingHome}
+            style={styles.homeGpsBtn}
+          >
+            <Ionicons name="home" size={16} color={Colors.primaryDark} />
+            <Text style={styles.homeBtnText}>
+              {myLocation?.home_lat != null ? 'Update Rumah' : 'Set Rumah Saya'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => setPickHomeMode((v) => !v)}
+            style={[styles.tapMapBtn, pickHomeMode && styles.tapMapBtnActive]}
+          >
+            <Ionicons
+              name="pin"
+              size={16}
+              color={pickHomeMode ? Colors.white : Colors.primaryDark}
+            />
+          </Pressable>
+        </View>
 
         <View style={styles.toggleRow}>
           <View style={styles.toggleTextCol}>
             <Text style={styles.toggleTitle}>Bagikan Lokasi Saya (Background)</Text>
             <Text style={styles.toggleSub}>
-              Update otomatis tiap 15 detik / pindah &gt;15m
+              Notifikasi otomatis saat masuk/keluar radius 50m rumah
             </Text>
           </View>
           {toggling ? (
@@ -662,11 +781,15 @@ export default function LocationTabScreen() {
           onPress={() => void Linking.openSettings()}
           style={styles.batteryHintBox}
         >
-          <Ionicons name="information-circle-outline" size={16} color={Colors.textMuted} />
+          <Ionicons
+            name="information-circle-outline"
+            size={15}
+            color={Colors.textMuted}
+          />
           <Text style={styles.batteryHintText}>
-            Jika lokasi latar belakang terhenti, matikan{' '}
-            <Text style={styles.batteryHintBold}>Battery Optimization (Setel Tidak Dibatasi)</Text>{' '}
-            di Pengaturan Android →
+            Matikan{' '}
+            <Text style={styles.batteryHintBold}>Battery Optimization</Text> di
+            Pengaturan Android agar lokasi & geofence 50m tetap aktif.
           </Text>
         </Pressable>
       </View>
@@ -705,7 +828,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
   },
-  distanceText: { fontSize: 13, fontWeight: '700', color: Colors.text },
+  distanceText: { fontSize: 12.5, fontWeight: '700', color: Colors.text },
   myPinBtn: {
     width: 38,
     height: 38,
@@ -721,31 +844,31 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.surface,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    paddingHorizontal: 18,
-    paddingTop: 16,
-    paddingBottom: 14,
+    paddingHorizontal: 16,
+    paddingTop: 14,
+    paddingBottom: 12,
     borderTopWidth: 1,
     borderColor: Colors.border,
-    gap: 12,
+    gap: 10,
   },
   partnerRow: { flexDirection: 'row', alignItems: 'center' },
   avatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     backgroundColor: Colors.primaryLight,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  avatarText: { fontSize: 18, fontWeight: '700', color: Colors.primaryDark },
-  partnerInfo: { flex: 1, marginLeft: 12, marginRight: 8 },
+  avatarText: { fontSize: 17, fontWeight: '700', color: Colors.primaryDark },
+  partnerInfo: { flex: 1, marginLeft: 10, marginRight: 8 },
   nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  partnerName: { fontSize: 16, fontWeight: '700', color: Colors.text },
+  partnerName: { fontSize: 15.5, fontWeight: '700', color: Colors.text },
   statusDot: { width: 8, height: 8, borderRadius: 4 },
   dotActive: { backgroundColor: '#16A34A' },
   dotPaused: { backgroundColor: '#9CA3AF' },
-  updatedSub: { fontSize: 12, color: Colors.textMuted, marginTop: 2 },
-  metaCol: { alignItems: 'flex-end', gap: 3 },
+  updatedSub: { fontSize: 11.5, color: Colors.textMuted, marginTop: 2 },
+  metaCol: { alignItems: 'flex-end' },
   batteryBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -756,22 +879,46 @@ const styles = StyleSheet.create({
     borderRadius: 99,
   },
   batteryText: { fontSize: 12, fontWeight: '700', color: Colors.primaryDark },
-  distanceMini: { fontSize: 11, fontWeight: '600', color: Colors.textMuted },
+  actionsRow: { flexDirection: 'row', gap: 8 },
   focusBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 7,
+    gap: 5,
     backgroundColor: Colors.primary,
-    paddingVertical: 11,
-    borderRadius: 14,
+    paddingVertical: 10,
+    borderRadius: 13,
   },
-  focusBtnText: { fontSize: 14, fontWeight: '700', color: Colors.white },
+  focusBtnText: { fontSize: 13, fontWeight: '700', color: Colors.white },
+  homeGpsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: Colors.primaryLight,
+    borderWidth: 1,
+    borderColor: Colors.secondary,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    borderRadius: 13,
+  },
+  homeBtnText: { fontSize: 12.5, fontWeight: '700', color: Colors.primaryDark },
+  tapMapBtn: {
+    width: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: Colors.primaryLight,
+    borderWidth: 1,
+    borderColor: Colors.secondary,
+    borderRadius: 13,
+  },
+  tapMapBtnActive: { backgroundColor: Colors.primary, borderColor: Colors.primary },
   toggleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: 10,
+    paddingTop: 8,
     borderTopWidth: 1,
     borderTopColor: Colors.border,
   },
@@ -781,12 +928,12 @@ const styles = StyleSheet.create({
   batteryHintBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
+    gap: 6,
     backgroundColor: Colors.surfaceMuted,
     paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 7,
     borderRadius: 10,
   },
-  batteryHintText: { flex: 1, fontSize: 11, color: Colors.textMuted, lineHeight: 15 },
+  batteryHintText: { flex: 1, fontSize: 10.5, color: Colors.textMuted, lineHeight: 14 },
   batteryHintBold: { fontWeight: '700', color: Colors.text },
 });
