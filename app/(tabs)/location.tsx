@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Tabs, useFocusEffect } from 'expo-router';
+import { Tabs, useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -195,6 +195,7 @@ const LEAFLET_HTML = `<!DOCTYPE html>
 
 export default function LocationTabScreen() {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const webViewRef = useRef<MapWebViewHandle>(null);
 
   const [profile, setProfile] = useState<LocalCoupleProfile>({
@@ -418,8 +419,12 @@ export default function LocationTabScreen() {
           />
         )}
 
-        {/* Badge Jarak Melayang di Atas */}
+        {/* Badge Jarak & Tombol Back ke Home Melayang di Atas */}
         <View style={[styles.topOverlay, { top: insets.top + 10 }]}>
+          <Pressable style={styles.myPinBtn} onPress={() => router.navigate('/')}>
+            <Ionicons name="chevron-back" size={20} color={Colors.primary} />
+          </Pressable>
+
           <View style={styles.distancePill}>
             <Ionicons name="navigate-circle" size={18} color={Colors.primary} />
             <Text style={styles.distanceText}>
@@ -427,10 +432,12 @@ export default function LocationTabScreen() {
             </Text>
           </View>
 
-          {myLocation && (
+          {myLocation ? (
             <Pressable style={styles.myPinBtn} onPress={handleFocusMe}>
               <Ionicons name="locate" size={18} color={Colors.text} />
             </Pressable>
+          ) : (
+            <View style={styles.overlaySpacer} />
           )}
         </View>
       </View>
@@ -584,6 +591,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
   },
+  overlaySpacer: { width: 38, height: 38 },
   bottomCard: {
     backgroundColor: Colors.surface,
     borderTopLeftRadius: 24,
