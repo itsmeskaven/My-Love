@@ -20,8 +20,13 @@ interface MapWebViewHandle {
   injectJavaScript: (script: string) => void;
 }
 
+type MapWebViewProps = AndroidWebViewProps & {
+  onMessage?: (event: { nativeEvent: { data: string } }) => void;
+  userAgent?: string;
+};
+
 const MapWebView = RawWebView as unknown as React.ComponentType<
-  AndroidWebViewProps & React.RefAttributes<MapWebViewHandle>
+  MapWebViewProps & React.RefAttributes<MapWebViewHandle>
 >;
 import {
   getOrCreateCoupleStats,
@@ -81,115 +86,228 @@ const LEAFLET_HTML = `<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.min.css" />
   <style>
-    html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: #f8f1f3; font-family: sans-serif; }
+    html, body, #map {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #FFF8F6; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      touch-action: none;
+    }
     .pin-wrap {
-      display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -100%);
+      display: flex; flex-direction: column; align-items: center;
+      transform: translate(-50%, -100%);
     }
     .pin-badge {
-      padding: 4px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
-      color: #fff; white-space: nowrap; box-shadow: 0 3px 10px rgba(0,0,0,0.22);
+      padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      color: #fff; white-space: nowrap; box-shadow: 0 4px 12px rgba(0,0,0,0.24);
       border: 2px solid #fff;
     }
     .pin-me { background: #2563EB; }
-    .pin-partner { background: #E11D48; }
-    .pin-paused { opacity: 0.6; }
-    .pin-dot {
-      width: 10px; height: 10px; border-radius: 50%; margin-top: 3px;
-      border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,0.25);
+    .pin-partner { background: #E15B78; }
+    .pin-paused { opacity: 0.65; }
+    .pin-stem {
+      width: 12px; height: 12px; border-radius: 50%; margin-top: 3px;
+      border: 2.5px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,0.3);
     }
-    .leaflet-control-attribution { font-size: 9px !important; }
+    .popup-box { min-width: 145px; line-height: 1.45; color: #3B2B2E; }
+    .popup-title { font-weight: 800; font-size: 13px; margin-bottom: 3px; }
+    .popup-meta { font-size: 11px; color: #6B5B60; }
+    .layer-pill {
+      position: absolute; right: 12px; bottom: 92px; z-index: 1000;
+      background: rgba(255,255,255,0.95); border: 1px solid #F5E1E4;
+      border-radius: 12px; padding: 7px 10px; font-size: 11px; font-weight: 700;
+      color: #3B2B2E; box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+    }
+    .leaflet-control-zoom {
+      border: 1px solid #F5E1E4 !important; border-radius: 12px !important;
+      overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.12) !important;
+      margin-bottom: 18px !important; margin-right: 12px !important;
+    }
+    .leaflet-control-zoom a {
+      color: #3B2B2E !important; font-weight: 700 !important;
+    }
+    .leaflet-control-attribution { font-size: 9px !important; background: rgba(255,255,255,0.75) !important; }
   </style>
 </head>
 <body>
   <div id="map"></div>
+  <button id="layerBtn" class="layer-pill" onclick="window.cycleLayer()">🗺️ Peta Jalan</button>
+
   <script>
-    const map = L.map('map', { zoomControl: false }).setView([-6.2, 106.816], 13);
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap'
-    }).addTo(map);
+    function bootLeaflet() {
+      if (typeof L === 'undefined') return;
 
-    let meMarker = null;
-    let partnerMarker = null;
-    let pairLine = null;
-    let didInitialFit = false;
+      const map = L.map('map', {
+        zoomControl: false,
+        tap: true,
+        dragging: true,
+        touchZoom: true,
+        doubleClickZoom: true,
+        scrollWheelZoom: true
+      }).setView([-6.200000, 106.816666], 13);
 
-    function esc(str) {
-      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
+      L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-    function buildIcon(label, isPartner, isSharing) {
-      const cls = isPartner ? 'pin-partner' : 'pin-me';
-      const dotColor = isPartner ? '#E11D48' : '#2563EB';
-      const pauseCls = isSharing === false ? 'pin-paused' : '';
-      return L.divIcon({
-        className: '',
-        iconSize: [0, 0],
-        html: '<div class="pin-wrap ' + pauseCls + '">' +
-              '<div class="pin-badge ' + cls + '">' + esc(label) + '</div>' +
-              '<div class="pin-dot" style="background:' + dotColor + '"></div>' +
-              '</div>'
-      });
-    }
-
-    window.updateMarkers = function(me, partner) {
-      const pts = [];
-
-      if (me && typeof me.latitude === 'number') {
-        const latlng = [me.latitude, me.longitude];
-        pts.push(latlng);
-        const icon = buildIcon('📍 ' + (me.display_name || 'Saya'), false, me.is_sharing);
-        if (!meMarker) {
-          meMarker = L.marker(latlng, { icon }).addTo(map);
-        } else {
-          meMarker.setLatLng(latlng);
-          meMarker.setIcon(icon);
+      const layers = [
+        {
+          label: '🗺️ Peta Jalan',
+          layer: L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+            subdomains: 'abcd',
+            maxZoom: 20,
+            attribution: '&copy; OpenStreetMap &copy; CARTO'
+          })
+        },
+        {
+          label: '🏙️ OpenStreetMap',
+          layer: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; OpenStreetMap'
+          })
+        },
+        {
+          label: '🛰️ Satelit',
+          layer: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            maxZoom: 19,
+            attribution: '&copy; Esri'
+          })
         }
+      ];
+
+      let activeLayerIdx = 0;
+      layers[0].layer.addTo(map);
+
+      window.cycleLayer = function() {
+        map.removeLayer(layers[activeLayerIdx].layer);
+        activeLayerIdx = (activeLayerIdx + 1) % layers.length;
+        layers[activeLayerIdx].layer.addTo(map);
+        document.getElementById('layerBtn').innerText = layers[activeLayerIdx].label;
+      };
+
+      let meMarker = null;
+      let partnerMarker = null;
+      let pairLine = null;
+      let didInitialFit = false;
+
+      function esc(str) {
+        return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       }
 
-      if (partner && typeof partner.latitude === 'number') {
-        const latlng = [partner.latitude, partner.longitude];
-        pts.push(latlng);
-        const bat = partner.battery_level != null ? ' • ' + partner.battery_level + '%' : '';
-        const icon = buildIcon('❤️ ' + (partner.display_name || 'Pasangan') + bat, true, partner.is_sharing);
-        if (!partnerMarker) {
-          partnerMarker = L.marker(latlng, { icon }).addTo(map);
-        } else {
-          partnerMarker.setLatLng(latlng);
-          partnerMarker.setIcon(icon);
-        }
+      function buildIcon(label, isPartner, isSharing) {
+        const cls = isPartner ? 'pin-partner' : 'pin-me';
+        const dotColor = isPartner ? '#E15B78' : '#2563EB';
+        const pauseCls = isSharing === false ? 'pin-paused' : '';
+        return L.divIcon({
+          className: '',
+          iconSize: [0, 0],
+          popupAnchor: [0, -34],
+          html: '<div class="pin-wrap ' + pauseCls + '">' +
+                '<div class="pin-badge ' + cls + '">' + esc(label) + '</div>' +
+                '<div class="pin-stem" style="background:' + dotColor + '"></div>' +
+                '</div>'
+        });
       }
 
-      if (pts.length === 2) {
-        if (!pairLine) {
-          pairLine = L.polyline(pts, { color: '#FB7185', weight: 3, dashArray: '6, 8' }).addTo(map);
-        } else {
-          pairLine.setLatLngs(pts);
-        }
-      } else if (pairLine) {
-        map.removeLayer(pairLine);
-        pairLine = null;
+      function buildPopupHtml(loc, fallbackName, isPartner) {
+        const name = esc(loc.display_name || fallbackName);
+        const bat = loc.battery_level != null ? loc.battery_level + '%' : '--%';
+        const status = loc.is_sharing === false ? 'Dijeda' : 'Aktif berbagi';
+        const timeStr = loc.updated_at ? new Date(loc.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-';
+        return '<div class="popup-box">' +
+               '<div class="popup-title">' + (isPartner ? '❤️ ' : '📍 ') + name + '</div>' +
+               '<div class="popup-meta">🔋 Baterai: <b>' + bat + '</b></div>' +
+               '<div class="popup-meta">📡 Status: ' + status + ' (' + timeStr + ')</div>' +
+               '</div>';
       }
 
-      if (!didInitialFit && pts.length > 0) {
-        didInitialFit = true;
+      window.updateMarkers = function(me, partner) {
+        const pts = [];
+
+        if (me && typeof me.latitude === 'number' && typeof me.longitude === 'number') {
+          const latlng = [me.latitude, me.longitude];
+          pts.push(latlng);
+          const batTag = me.battery_level != null ? ' • ' + me.battery_level + '%' : '';
+          const icon = buildIcon('📍 ' + (me.display_name || 'Saya') + batTag, false, me.is_sharing);
+          const popupHtml = buildPopupHtml(me, 'Saya', false);
+          if (!meMarker) {
+            meMarker = L.marker(latlng, { icon }).addTo(map).bindPopup(popupHtml);
+          } else {
+            meMarker.setLatLng(latlng);
+            meMarker.setIcon(icon);
+            meMarker.setPopupContent(popupHtml);
+          }
+        }
+
+        if (partner && typeof partner.latitude === 'number' && typeof partner.longitude === 'number') {
+          const latlng = [partner.latitude, partner.longitude];
+          pts.push(latlng);
+          const batTag = partner.battery_level != null ? ' • ' + partner.battery_level + '%' : '';
+          const icon = buildIcon('❤️ ' + (partner.display_name || 'Pasangan') + batTag, true, partner.is_sharing);
+          const popupHtml = buildPopupHtml(partner, 'Pasangan', true);
+          if (!partnerMarker) {
+            partnerMarker = L.marker(latlng, { icon }).addTo(map).bindPopup(popupHtml);
+          } else {
+            partnerMarker.setLatLng(latlng);
+            partnerMarker.setIcon(icon);
+            partnerMarker.setPopupContent(popupHtml);
+          }
+        }
+
         if (pts.length === 2) {
-          map.fitBounds(pts, { padding: [60, 60], maxZoom: 16 });
-        } else {
-          map.setView(pts[0], 15);
+          if (!pairLine) {
+            pairLine = L.polyline(pts, { color: '#E15B78', weight: 3, dashArray: '7, 8', opacity: 0.85 }).addTo(map);
+          } else {
+            pairLine.setLatLngs(pts);
+          }
+        } else if (pairLine) {
+          map.removeLayer(pairLine);
+          pairLine = null;
         }
-      }
-    };
 
-    window.focusLocation = function(lat, lng) {
-      if (typeof lat === 'number' && typeof lng === 'number') {
-        map.flyTo([lat, lng], 16, { duration: 0.8 });
+        if (!didInitialFit && pts.length > 0) {
+          didInitialFit = true;
+          if (pts.length === 2) {
+            map.fitBounds(pts, { padding: [65, 65], maxZoom: 16 });
+          } else {
+            map.setView(pts[0], 15);
+          }
+        }
+      };
+
+      window.focusLocation = function(lat, lng, openPartnerPopup) {
+        if (typeof lat === 'number' && typeof lng === 'number') {
+          map.flyTo([lat, lng], 16, { duration: 0.85 });
+          if (openPartnerPopup && partnerMarker) {
+            setTimeout(function() { partnerMarker.openPopup(); }, 450);
+          } else if (!openPartnerPopup && meMarker) {
+            setTimeout(function() { meMarker.openPopup(); }, 450);
+          }
+        }
+      };
+
+      window.fitBothMarkers = function() {
+        const pts = [];
+        if (meMarker) pts.push(meMarker.getLatLng());
+        if (partnerMarker) pts.push(partnerMarker.getLatLng());
+        if (pts.length === 2) {
+          map.fitBounds(pts, { padding: [65, 65], maxZoom: 16 });
+        } else if (pts.length === 1) {
+          map.flyTo(pts[0], 15);
+        }
+      };
+
+      setTimeout(function() { map.invalidateSize(); }, 200);
+
+      if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+        window.ReactNativeWebView.postMessage('MAP_READY');
       }
-    };
+    }
   </script>
+  <script
+    src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"
+    onload="bootLeaflet()"
+    onerror="(function(){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.min.js';s.onload=bootLeaflet;document.body.appendChild(s);})()"
+  ></script>
 </body>
 </html>`;
 
@@ -342,14 +460,14 @@ export default function LocationTabScreen() {
       return;
     }
     webViewRef.current?.injectJavaScript(
-      `window.focusLocation && window.focusLocation(${partnerLocation.latitude}, ${partnerLocation.longitude}); true;`
+      `window.focusLocation && window.focusLocation(${partnerLocation.latitude}, ${partnerLocation.longitude}, true); true;`
     );
   };
 
   const handleFocusMe = () => {
     if (!myLocation) return;
     webViewRef.current?.injectJavaScript(
-      `window.focusLocation && window.focusLocation(${myLocation.latitude}, ${myLocation.longitude}); true;`
+      `window.focusLocation && window.focusLocation(${myLocation.latitude}, ${myLocation.longitude}, false); true;`
     );
   };
 
@@ -411,10 +529,17 @@ export default function LocationTabScreen() {
           <MapWebView
             ref={webViewRef}
             originWhitelist={['*']}
-            source={{ html: LEAFLET_HTML }}
+            source={{ html: LEAFLET_HTML, baseUrl: 'https://mylove.app' }}
+            userAgent="MyLoveCoupleApp/1.0 (Android)"
             javaScriptEnabled
             domStorageEnabled
-            onLoadEnd={() => setMapReady(true)}
+            mixedContentMode="always"
+            nestedScrollEnabled
+            onMessage={(e) => {
+              if (e.nativeEvent.data === 'MAP_READY') {
+                setMapReady(true);
+              }
+            }}
             style={styles.webview}
           />
         )}
