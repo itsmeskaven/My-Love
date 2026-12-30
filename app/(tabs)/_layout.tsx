@@ -113,22 +113,6 @@ export default function TabsLayout() {
           headerLeft: () => <BackToHomeButton />,
         }}
       />
-      <Tabs.Screen
-        name="savings"
-        options={{
-          title: 'Tabungan Pasangan',
-          href: null,
-          headerLeft: () => <BackToHomeButton />,
-        }}
-      />
-      <Tabs.Screen
-        name="calendar"
-        options={{
-          title: 'Kalender Pasangan',
-          href: null,
-          headerLeft: () => <BackToHomeButton />,
-        }}
-      />
     </Tabs>
   );
 }

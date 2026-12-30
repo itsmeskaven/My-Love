@@ -86,8 +86,32 @@ export default function RootLayout() {
       ) : isSupabaseConfigured && !session ? (
         <AuthScreen />
       ) : (
-        <Stack screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="(tabs)" />
+        <Stack
+          screenOptions={{
+            headerShown: false,
+            headerStyle: { backgroundColor: Colors.surface },
+            headerTintColor: Colors.primary,
+            headerTitleStyle: { color: Colors.text, fontWeight: '700' },
+            headerShadowVisible: false,
+          }}
+        >
+          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          <Stack.Screen
+            name="savings"
+            options={{
+              headerShown: true,
+              title: 'Tabungan Pasangan',
+              headerBackTitle: 'Home',
+            }}
+          />
+          <Stack.Screen
+            name="calendar"
+            options={{
+              headerShown: true,
+              title: 'Kalender Pasangan',
+              headerBackTitle: 'Home',
+            }}
+          />
         </Stack>
       )}
     </SafeAreaProvider>
