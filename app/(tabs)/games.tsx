@@ -11,41 +11,34 @@ import {
   View,
 } from 'react-native';
 import {
+  createInitialSnakesState,
+  SnakesLaddersGame,
+  SnakesLaddersState,
+} from '@/components/games/SnakesLaddersGame';
+import {
+  attachGuestToUnoState,
+  createWaitingUnoState,
+  UnoCoupleGame,
+  UnoRoomState,
+} from '@/components/games/UnoCoupleGame';
+import {
   awardCoupleXp,
   getOrCreateCoupleStats,
   loadLocalProfile,
+  LocalCoupleProfile,
 } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
-import { CoupleStats, getTargetXp, XP_REWARDS } from '@/types/models';
+import {
+  CoupleStats,
+  GameRoom,
+  getTargetXp,
+  OnlineGameType,
+  XP_REWARDS,
+} from '@/types/models';
 
-type ActiveGame = 'MENU' | 'TOD' | 'TTT';
-type TodCategory = 'Santai' | 'Romantis' | 'Serius';
-type TodType = 'Truth' | 'Dare';
+type ScreenMode = 'MENU' | 'SNAKES_LADDERS' | 'UNO' | 'TTT';
 type CellSymbol = '❤️' | '⭐' | null;
-
-interface TodCard {
-  category: TodCategory;
-  type: TodType;
-  prompt: string;
-}
-
-const TOD_CATEGORIES: TodCategory[] = ['Santai', 'Romantis', 'Serius'];
-
-const TOD_DECK: TodCard[] = [
-  { category: 'Santai', type: 'Truth', prompt: 'Kebiasaan kecilku apa yang diam-diam paling bikin kamu gemas?' },
-  { category: 'Santai', type: 'Truth', prompt: 'Makanan apa yang paling ingin kita makan bareng akhir pekan ini?' },
-  { category: 'Santai', type: 'Dare', prompt: 'Tirukan ekspresi favoritku selama 15 detik!' },
-  { category: 'Santai', type: 'Dare', prompt: 'Ambil selfie berdua dengan pose paling konyol sekarang juga!' },
-  { category: 'Romantis', type: 'Truth', prompt: 'Momen kapan pertama kali kamu yakin jatuh cinta sama aku?' },
-  { category: 'Romantis', type: 'Truth', prompt: 'Hal sederhana apa dariku yang selalu bikin kamu merasa tenang?' },
-  { category: 'Romantis', type: 'Dare', prompt: 'Tatap mata pasanganmu 15 detik lalu ucapkan 3 pujian tulus.' },
-  { category: 'Romantis', type: 'Dare', prompt: 'Peluk pasanganmu erat selama 20 detik tanpa bicara apa-apa.' },
-  { category: 'Serius', type: 'Truth', prompt: 'Impian apa yang paling ingin kita capai berdua dalam 3 tahun ke depan?' },
-  { category: 'Serius', type: 'Truth', prompt: 'Bagaimana cara terbaik aku mendukungmu saat kamu sedang lelah?' },
-  { category: 'Serius', type: 'Dare', prompt: 'Ucapkan satu terima kasih terdalam atas hal yang pasanganmu lakukan bulan ini.' },
-  { category: 'Serius', type: 'Dare', prompt: 'Buat satu komitmen kecil minggu ini agar hubungan kita makin hangat.' },
-];
 
 const WIN_LINES = [
   [0, 1, 2],
@@ -58,46 +51,55 @@ const WIN_LINES = [
   [2, 4, 6],
 ];
 
-function pickCard(
-  category: TodCategory,
-  type: TodType | null,
-  exclude: TodCard | null
-): TodCard {
-  const pool = TOD_DECK.filter(
-    (c) => c.category === category && (!type || c.type === type)
-  );
-  const filtered = pool.filter((c) => c.prompt !== exclude?.prompt);
-  const source = filtered.length > 0 ? filtered : pool;
-  return source[Math.floor(Math.random() * source.length)];
-}
-
 export default function GamesTabScreen() {
+  const [profile, setProfile] = useState<LocalCoupleProfile>({
+    coupleCode: 'MYLOVE',
+    myName: 'Aku',
+    partnerName: 'Sayang',
+  });
+  const [myUserId, setMyUserId] = useState<string>('');
   const [stats, setStats] = useState<CoupleStats | null>(null);
-  const [coupleCode, setCoupleCode] = useState('MYLOVE');
   const [loading, setLoading] = useState(true);
-  const [savingXp, setSavingXp] = useState(false);
-  const [activeGame, setActiveGame] = useState<ActiveGame>('MENU');
+  const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<ScreenMode>('MENU');
   const [rewardBanner, setRewardBanner] = useState<string | null>(null);
 
-  // State Truth or Dare
-  const [todCategory, setTodCategory] = useState<TodCategory>('Santai');
-  const [currentCard, setCurrentCard] = useState<TodCard>(() =>
-    pickCard('Santai', null, null)
-  );
-  const [todClaimed, setTodClaimed] = useState(false);
+  // Room Online Real-time (Ular Tangga & Uno)
+  const [roomsByType, setRoomsByType] = useState<
+    Partial<Record<OnlineGameType, GameRoom>>
+  >({});
+  const [joinedRoomId, setJoinedRoomId] = useState<string | null>(null);
 
-  // State Tic-Tac-Toe
+  // Tic-Tac-Toe lokal
   const [board, setBoard] = useState<CellSymbol[]>(Array(9).fill(null));
   const [turn, setTurn] = useState<'❤️' | '⭐'>('❤️');
   const [winner, setWinner] = useState<'❤️' | '⭐' | 'DRAW' | null>(null);
   const [winCells, setWinCells] = useState<number[]>([]);
-  const [scores, setScores] = useState({ heart: 0, star: 0, draw: 0 });
 
   useFocusEffect(
     useCallback(() => {
-      loadLocalProfile().then((p) => setCoupleCode(p.coupleCode));
+      loadLocalProfile().then(setProfile);
     }, [])
   );
+
+  const fetchLatestRooms = useCallback(async (coupleId: string) => {
+    const { data, error } = await supabase
+      .from('game_rooms')
+      .select('*')
+      .eq('couple_id', coupleId)
+      .order('updated_at', { ascending: false })
+      .limit(10);
+
+    if (error || !data) return;
+
+    const latest: Partial<Record<OnlineGameType, GameRoom>> = {};
+    for (const row of data as GameRoom[]) {
+      if (!latest[row.game_type]) {
+        latest[row.game_type] = row;
+      }
+    }
+    setRoomsByType(latest);
+  }, []);
 
   useEffect(() => {
     if (!isSupabaseConfigured) {
@@ -108,15 +110,41 @@ export default function GamesTabScreen() {
     let active = true;
     let channel: ReturnType<typeof supabase.channel> | null = null;
 
-    async function loadStats() {
+    (async () => {
       setLoading(true);
       try {
-        const couple = await getOrCreateCoupleStats(coupleCode);
+        const [{ data: userRes }, couple] = await Promise.all([
+          supabase.auth.getUser(),
+          getOrCreateCoupleStats(profile.coupleCode),
+        ]);
         if (!active) return;
+
+        setMyUserId(userRes.user?.id ?? 'local-user');
         setStats(couple);
+        await fetchLatestRooms(couple.id);
 
         channel = supabase
-          .channel(`games-stats-${couple.id}`)
+          .channel(`games-online-${couple.id}`)
+          .on(
+            'postgres_changes',
+            {
+              event: '*',
+              schema: 'public',
+              table: 'game_rooms',
+              filter: `couple_id=eq.${couple.id}`,
+            },
+            (payload) => {
+              if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+                const updatedRoom = payload.new as GameRoom;
+                setRoomsByType((prev) => ({
+                  ...prev,
+                  [updatedRoom.game_type]: updatedRoom,
+                }));
+              } else {
+                void fetchLatestRooms(couple.id);
+              }
+            }
+          )
           .on(
             'postgres_changes',
             {
@@ -131,108 +159,199 @@ export default function GamesTabScreen() {
           )
           .subscribe();
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Gagal memuat statistik';
-        Alert.alert('Koneksi Bermasalah', msg);
+        const msg = err instanceof Error ? err.message : 'Gagal memuat game.';
+        Alert.alert('Games', msg);
       } finally {
         if (active) setLoading(false);
       }
-    }
-
-    loadStats();
+    })();
 
     return () => {
       active = false;
       if (channel) supabase.removeChannel(channel);
     };
-  }, [coupleCode]);
+  }, [profile.coupleCode, fetchLatestRooms]);
 
-  const grantRoundReward = async () => {
-    if (!stats || savingXp) return;
-    setSavingXp(true);
-    try {
-      const prevLevel = stats.level;
-      const updated = await awardCoupleXp(stats.id, XP_REWARDS.MINI_GAME);
-      if (updated) {
-        setStats(updated);
-        const leveledUp = updated.level > prevLevel;
-        setRewardBanner(
-          leveledUp
-            ? `🎉 Level Up ke Lv.${updated.level}! (+${XP_REWARDS.MINI_GAME} XP)`
-            : `+${XP_REWARDS.MINI_GAME} XP ditambahkan ke Level Pasangan! 🎉`
-        );
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan XP';
-      Alert.alert('Gagal Update XP', msg);
-    } finally {
-      setSavingXp(false);
+  const grantWinnerXp = async (winnerLabel: string) => {
+    if (!stats) return;
+    const prevLevel = stats.level;
+    const updated = await awardCoupleXp(stats.id, XP_REWARDS.MINI_GAME);
+    if (updated) {
+      setStats(updated);
+      setRewardBanner(
+        updated.level > prevLevel
+          ? `🎉 ${winnerLabel} menang! Level Up ke Lv.${updated.level} (+${XP_REWARDS.MINI_GAME} XP)`
+          : `🎉 ${winnerLabel} menang! +${XP_REWARDS.MINI_GAME} XP ditambahkan`
+      );
     }
   };
 
-  // Handler Truth or Dare
-  const handleSelectCategory = (cat: TodCategory) => {
-    setTodCategory(cat);
-    setCurrentCard((prev) => pickCard(cat, null, prev));
-    setTodClaimed(false);
+  // === Lobby Actions: Buat Room Baru / Gabung Room Aktif ===
+  const handleCreateOnlineRoom = async (gameType: OnlineGameType) => {
+    if (!stats || !myUserId || busy) return;
+    setBusy(true);
     setRewardBanner(null);
+
+    try {
+      const initialState =
+        gameType === 'SNAKES_LADDERS'
+          ? createInitialSnakesState(myUserId, profile.myName)
+          : createWaitingUnoState(myUserId, profile.myName);
+
+      const { data, error } = await supabase
+        .from('game_rooms')
+        .insert({
+          couple_id: stats.id,
+          game_type: gameType,
+          status: 'WAITING',
+          turn_user_id: myUserId,
+          state: initialState,
+          winner_name: null,
+          updated_at: new Date().toISOString(),
+        })
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      const room = data as GameRoom;
+      setRoomsByType((prev) => ({ ...prev, [gameType]: room }));
+      setJoinedRoomId(room.id);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuat room.';
+      Alert.alert('Gagal Buat Room', msg);
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleDrawCard = (type: TodType | null) => {
-    setCurrentCard((prev) => pickCard(todCategory, type, prev));
-    setTodClaimed(false);
+  const handleJoinActiveRoom = async (room: GameRoom) => {
+    if (!myUserId || busy) return;
+
+    const rawState = room.state as { hostId?: string; guestId?: string | null };
+    // Jika user adalah host atau sudah terdaftar sebagai guest, langsung buka room
+    if (rawState.hostId === myUserId || rawState.guestId === myUserId) {
+      setJoinedRoomId(room.id);
+      return;
+    }
+
+    if (room.status !== 'WAITING') {
+      Alert.alert('Room Sudah Selesai', 'Silakan buat room baru untuk bermain lagi.');
+      return;
+    }
+
+    setBusy(true);
     setRewardBanner(null);
+    try {
+      let nextState: unknown;
+      if (room.game_type === 'SNAKES_LADDERS') {
+        const sl = room.state as unknown as SnakesLaddersState;
+        nextState = {
+          ...sl,
+          guestId: myUserId,
+          guestName: profile.myName,
+          positions: { ...sl.positions, [myUserId]: 1 },
+          lastLog: `${profile.myName} bergabung! Giliran ${sl.hostName} melempar dadu.`,
+        } satisfies SnakesLaddersState;
+      } else {
+        const uno = room.state as unknown as UnoRoomState;
+        nextState = attachGuestToUnoState(uno, myUserId, profile.myName);
+      }
+
+      const { data, error } = await supabase
+        .from('game_rooms')
+        .update({
+          status: 'PLAYING',
+          turn_user_id: rawState.hostId ?? myUserId,
+          state: nextState,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', room.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      const updated = data as GameRoom;
+      setRoomsByType((prev) => ({ ...prev, [room.game_type]: updated }));
+      setJoinedRoomId(updated.id);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal bergabung ke room.';
+      Alert.alert('Gagal Gabung Room', msg);
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleCompleteTod = async () => {
-    if (todClaimed) return;
-    setTodClaimed(true);
-    await grantRoundReward();
+  const handleUpdateRoomState = async (
+    room: GameRoom,
+    nextState: unknown,
+    nextTurnId: string | null,
+    winnerName?: string | null
+  ) => {
+    setBusy(true);
+    try {
+      const isFinishing = Boolean(winnerName);
+      const { data, error } = await supabase
+        .from('game_rooms')
+        .update({
+          status: isFinishing ? 'FINISHED' : 'PLAYING',
+          turn_user_id: nextTurnId,
+          state: nextState,
+          winner_name: winnerName ?? null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', room.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      if (data) {
+        const updated = data as GameRoom;
+        setRoomsByType((prev) => ({ ...prev, [room.game_type]: updated }));
+      }
+
+      if (isFinishing && winnerName) {
+        await grantWinnerXp(winnerName);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal sinkronisasi langkah.';
+      Alert.alert('Koneksi Game', msg);
+    } finally {
+      setBusy(false);
+    }
   };
 
-  // Handler Tic-Tac-Toe
-  const handleCellPress = async (idx: number) => {
+  // === Tic-Tac-Toe Lokal ===
+  const handleTttCell = async (idx: number) => {
     if (board[idx] !== null || winner !== null) return;
-
     const nextBoard = [...board];
     nextBoard[idx] = turn;
 
-    const matchedLine = WIN_LINES.find(
+    const line = WIN_LINES.find(
       ([a, b, c]) =>
         nextBoard[a] && nextBoard[a] === nextBoard[b] && nextBoard[a] === nextBoard[c]
     );
 
-    let roundResult: '❤️' | '⭐' | 'DRAW' | null = null;
-    if (matchedLine) {
-      roundResult = turn;
-      setWinCells(matchedLine);
-      setScores((s) => ({
-        ...s,
-        heart: s.heart + (turn === '❤️' ? 1 : 0),
-        star: s.star + (turn === '⭐' ? 1 : 0),
-      }));
-    } else if (nextBoard.every((cell) => cell !== null)) {
-      roundResult = 'DRAW';
-      setScores((s) => ({ ...s, draw: s.draw + 1 }));
+    let res: '❤️' | '⭐' | 'DRAW' | null = null;
+    if (line) {
+      res = turn;
+      setWinCells(line);
+    } else if (nextBoard.every((c) => c !== null)) {
+      res = 'DRAW';
     }
 
     setBoard(nextBoard);
-    setWinner(roundResult);
+    setWinner(res);
     setTurn(turn === '❤️' ? '⭐' : '❤️');
 
-    if (roundResult !== null) {
-      await grantRoundReward();
+    if (res) {
+      await grantWinnerXp(res === 'DRAW' ? 'Ronde Seri' : `Pemenang ${res}`);
     }
   };
 
-  const handleResetTtt = () => {
+  const resetTtt = () => {
     setBoard(Array(9).fill(null));
     setWinner(null);
     setWinCells([]);
-    setRewardBanner(null);
-  };
-
-  const switchMode = (mode: ActiveGame) => {
-    setActiveGame(mode);
     setRewardBanner(null);
   };
 
@@ -240,17 +359,32 @@ export default function GamesTabScreen() {
   const currentXp = stats?.current_xp ?? 0;
   const targetXp = getTargetXp(level);
 
+  const activeOnlineType: OnlineGameType | null =
+    mode === 'SNAKES_LADDERS' || mode === 'UNO' ? mode : null;
+  const activeRoom = activeOnlineType ? roomsByType[activeOnlineType] ?? null : null;
+  const inActiveRoom =
+    activeRoom != null &&
+    joinedRoomId === activeRoom.id &&
+    (activeRoom.status === 'PLAYING' || activeRoom.status === 'FINISHED');
+
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* Bar Info Level & Tombol Kembali */}
+      {/* Bar Header Mini Games & XP */}
       <View style={styles.topRow}>
-        {activeGame !== 'MENU' ? (
-          <Pressable style={styles.backBtn} onPress={() => switchMode('MENU')}>
-            <Ionicons name="arrow-back" size={20} color={Colors.text} />
-            <Text style={styles.backText}>Menu</Text>
+        {mode !== 'MENU' ? (
+          <Pressable
+            style={styles.backBtn}
+            onPress={() => {
+              setMode('MENU');
+              setJoinedRoomId(null);
+              setRewardBanner(null);
+            }}
+          >
+            <Ionicons name="arrow-back" size={20} color={Colors.primary} />
+            <Text style={styles.backText}>Daftar Game</Text>
           </Pressable>
         ) : (
-          <Text style={styles.heading}>Pilih Permainan</Text>
+          <Text style={styles.heading}>Mini Games Pasangan</Text>
         )}
 
         <View style={styles.xpPill}>
@@ -258,7 +392,7 @@ export default function GamesTabScreen() {
             <ActivityIndicator size="small" color={Colors.primary} />
           ) : (
             <Text style={styles.xpPillText}>
-              Lv.{level} • {currentXp}/{targetXp} XP
+              Lv.{level} · {currentXp}/{targetXp} XP
             </Text>
           )}
         </View>
@@ -270,124 +404,147 @@ export default function GamesTabScreen() {
         </View>
       )}
 
-      {activeGame === 'MENU' && (
+      {/* MENU PILIHAN GAME (Truth or Dare sudah dihapus) */}
+      {mode === 'MENU' && (
         <View style={styles.menuList}>
-          <Pressable style={styles.menuCard} onPress={() => switchMode('TOD')}>
+          <Pressable
+            style={styles.menuCard}
+            onPress={() => setMode('SNAKES_LADDERS')}
+          >
             <View style={styles.iconBox}>
-              <Ionicons name="sparkles" size={26} color={Colors.primary} />
+              <Ionicons name="dice" size={26} color={Colors.primary} />
             </View>
-            <View style={styles.menuCardBody}>
-              <Text style={styles.menuTag}>🃏 3 KATEGORI</Text>
-              <Text style={styles.menuTitle}>Truth or Dare Pasangan</Text>
+            <View style={styles.menuBody}>
+              <Text style={styles.menuTag}>ONLINE REAL-TIME · 2 HP</Text>
+              <Text style={styles.menuTitle}>Ular Tangga Pasangan</Text>
               <Text style={styles.menuDesc}>
-                Kartu acak Santai, Romantis, dan Serius • +{XP_REWARDS.MINI_GAME} XP/ronde
+                Papan 1–100 (5 tangga & 5 ular), lempar dadu bergantian live · +25 XP
               </Text>
             </View>
           </Pressable>
 
-          <Pressable style={styles.menuCard} onPress={() => switchMode('TTT')}>
+          <Pressable style={styles.menuCard} onPress={() => setMode('UNO')}>
             <View style={styles.iconBox}>
-              <Ionicons name="grid" size={26} color={Colors.primary} />
+              <Ionicons name="albums" size={26} color={Colors.primary} />
             </View>
-            <View style={styles.menuCardBody}>
-              <Text style={styles.menuTag}>❤️ VS ⭐</Text>
-              <Text style={styles.menuTitle}>Tic-Tac-Toe Berdua</Text>
+            <View style={styles.menuBody}>
+              <Text style={styles.menuTag}>ONLINE REAL-TIME · 2 HP</Text>
+              <Text style={styles.menuTitle}>Uno Pasangan</Text>
               <Text style={styles.menuDesc}>
-                Main bergantian 2 pemain di satu layar • +{XP_REWARDS.MINI_GAME} XP/ronde
+                Kartu warna, Skip, Reverse, & +2 tersinkron langsung antar HP · +25 XP
+              </Text>
+            </View>
+          </Pressable>
+
+          <Pressable style={styles.menuCard} onPress={() => setMode('TTT')}>
+            <View style={styles.iconBox}>
+              <Ionicons name="grid" size={25} color={Colors.primary} />
+            </View>
+            <View style={styles.menuBody}>
+              <Text style={styles.menuTag}>1 LAYAR BERDUA</Text>
+              <Text style={styles.menuTitle}>Tic-Tac-Toe (❤️ vs ⭐)</Text>
+              <Text style={styles.menuDesc}>
+                Main cepat di satu HP saat sedang bersama · +25 XP
               </Text>
             </View>
           </Pressable>
         </View>
       )}
 
-      {activeGame === 'TOD' && (
-        <View style={styles.gameBox}>
-          <View style={styles.chipRow}>
-            {TOD_CATEGORIES.map((cat) => {
-              const active = todCategory === cat;
-              return (
+      {/* LOBBY ATAU ARENA GAME ONLINE (ULAR TANGGA / UNO) */}
+      {activeOnlineType && !inActiveRoom && (
+        <View style={styles.lobbyCard}>
+          <Ionicons
+            name={activeOnlineType === 'SNAKES_LADDERS' ? 'dice' : 'albums'}
+            size={36}
+            color={Colors.primary}
+          />
+          <Text style={styles.lobbyTitle}>
+            Lobby {activeOnlineType === 'SNAKES_LADDERS' ? 'Ular Tangga' : 'Uno Pasangan'}
+          </Text>
+          <Text style={styles.lobbySub}>
+            Buat room baru lalu minta pasanganmu menekan &quot;Gabung Room Aktif&quot; di HP-nya.
+          </Text>
+
+          {activeRoom &&
+            (activeRoom.status === 'WAITING' || activeRoom.status === 'PLAYING') && (
+              <View style={styles.activeRoomBox}>
+                <Text style={styles.activeRoomLabel}>
+                  Room Aktif ({activeRoom.status === 'WAITING' ? 'Menunggu Pasangan' : 'Sedang Bermain'})
+                </Text>
                 <Pressable
-                  key={cat}
-                  onPress={() => handleSelectCategory(cat)}
-                  style={[styles.chip, active && styles.chipActive]}
+                  onPress={() => handleJoinActiveRoom(activeRoom)}
+                  disabled={busy}
+                  style={styles.joinBtn}
                 >
-                  <Text style={[styles.chipText, active && styles.chipTextActive]}>
-                    {cat}
+                  <Ionicons name="enter-outline" size={18} color={Colors.white} />
+                  <Text style={styles.joinBtnText}>
+                    {joinedRoomId === activeRoom.id && activeRoom.status === 'WAITING'
+                      ? 'Menunggu Pasangan Masuk...'
+                      : 'Gabung Room Aktif Pasangan'}
                   </Text>
                 </Pressable>
-              );
-            })}
-          </View>
-
-          <View style={styles.todCard}>
-            <View
-              style={[
-                styles.todBadge,
-                currentCard.type === 'Dare' && styles.todBadgeDare,
-              ]}
-            >
-              <Text style={styles.todBadgeText}>
-                {currentCard.type.toUpperCase()} • {currentCard.category}
-              </Text>
-            </View>
-            <Text style={styles.todPrompt}>{currentCard.prompt}</Text>
-          </View>
-
-          <View style={styles.drawRow}>
-            <Pressable
-              style={styles.secondaryBtn}
-              onPress={() => handleDrawCard('Truth')}
-            >
-              <Text style={styles.secondaryBtnText}>Truth</Text>
-            </Pressable>
-            <Pressable
-              style={styles.secondaryBtn}
-              onPress={() => handleDrawCard('Dare')}
-            >
-              <Text style={styles.secondaryBtnText}>Dare</Text>
-            </Pressable>
-            <Pressable
-              style={styles.outlineBtn}
-              onPress={() => handleDrawCard(null)}
-            >
-              <Text style={styles.outlineBtnText}>Acak</Text>
-            </Pressable>
-          </View>
+              </View>
+            )}
 
           <Pressable
-            onPress={handleCompleteTod}
-            disabled={todClaimed || savingXp}
-            style={[
-              styles.primaryBtn,
-              (todClaimed || savingXp) && styles.primaryBtnDisabled,
-            ]}
+            onPress={() => handleCreateOnlineRoom(activeOnlineType)}
+            disabled={busy}
+            style={styles.createBtn}
           >
-            <Text style={styles.primaryBtnText}>
-              {todClaimed
-                ? 'XP Ronde Sudah Diklaim ✓'
-                : `Selesai Ronde (+${XP_REWARDS.MINI_GAME} XP)`}
-            </Text>
+            <Ionicons name="add-circle-outline" size={18} color={Colors.primaryDark} />
+            <Text style={styles.createBtnText}>Buat Room Baru</Text>
           </Pressable>
         </View>
       )}
 
-      {activeGame === 'TTT' && (
-        <View style={styles.gameBox}>
-          <View style={styles.scoreRow}>
-            <View style={styles.scoreCard}>
-              <Text style={styles.scoreLabel}>❤️ Pemain 1</Text>
-              <Text style={styles.scoreVal}>{scores.heart}</Text>
-            </View>
-            <View style={styles.scoreCard}>
-              <Text style={styles.scoreLabel}>Seri</Text>
-              <Text style={styles.scoreVal}>{scores.draw}</Text>
-            </View>
-            <View style={styles.scoreCard}>
-              <Text style={styles.scoreLabel}>⭐ Pemain 2</Text>
-              <Text style={styles.scoreVal}>{scores.star}</Text>
-            </View>
-          </View>
+      {mode === 'SNAKES_LADDERS' && inActiveRoom && activeRoom && (
+        <View style={styles.arenaWrap}>
+          <SnakesLaddersGame
+            room={activeRoom as unknown as GameRoom<SnakesLaddersState>}
+            myUserId={myUserId}
+            myName={profile.myName}
+            busy={busy}
+            onUpdateRoom={(nextState, nextTurnId, winnerName) =>
+              handleUpdateRoomState(activeRoom, nextState, nextTurnId, winnerName)
+            }
+          />
+          {activeRoom.status === 'FINISHED' && (
+            <Pressable
+              onPress={() => handleCreateOnlineRoom('SNAKES_LADDERS')}
+              style={styles.primaryBtn}
+            >
+              <Text style={styles.primaryBtnText}>Buat Room Ular Tangga Baru</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
 
+      {mode === 'UNO' && inActiveRoom && activeRoom && (
+        <View style={styles.arenaWrap}>
+          <UnoCoupleGame
+            room={activeRoom as unknown as GameRoom<UnoRoomState>}
+            myUserId={myUserId}
+            myName={profile.myName}
+            busy={busy}
+            onUpdateRoom={(nextState, nextTurnId, winnerName) =>
+              handleUpdateRoomState(activeRoom, nextState, nextTurnId, winnerName)
+            }
+          />
+          {activeRoom.status === 'FINISHED' && (
+            <Pressable
+              onPress={() => handleCreateOnlineRoom('UNO')}
+              style={styles.primaryBtn}
+            >
+              <Text style={styles.primaryBtnText}>Buat Room Uno Baru</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+
+      {/* TIC-TAC-TOE LOKAL */}
+      {mode === 'TTT' && (
+        <View style={styles.arenaWrap}>
           <Text style={styles.turnStatus}>
             {winner === 'DRAW'
               ? 'Hasil Seri!'
@@ -397,22 +554,22 @@ export default function GamesTabScreen() {
           </Text>
 
           <View style={styles.gridBoard}>
-            {board.map((cell, idx) => {
-              const isWin = winCells.includes(idx);
-              return (
-                <Pressable
-                  key={idx}
-                  onPress={() => handleCellPress(idx)}
-                  disabled={cell !== null || winner !== null}
-                  style={[styles.gridCell, isWin && styles.gridCellWin]}
-                >
-                  <Text style={styles.cellSymbol}>{cell ?? ''}</Text>
-                </Pressable>
-              );
-            })}
+            {board.map((cell, idx) => (
+              <Pressable
+                key={idx}
+                onPress={() => handleTttCell(idx)}
+                disabled={cell !== null || winner !== null}
+                style={[
+                  styles.gridCell,
+                  winCells.includes(idx) && styles.gridCellWin,
+                ]}
+              >
+                <Text style={styles.cellSymbol}>{cell ?? ''}</Text>
+              </Pressable>
+            ))}
           </View>
 
-          <Pressable style={styles.primaryBtn} onPress={handleResetTtt}>
+          <Pressable style={styles.primaryBtn} onPress={resetTtt}>
             <Text style={styles.primaryBtnText}>
               {winner ? 'Main Ronde Baru' : 'Reset Papan'}
             </Text>
@@ -425,18 +582,20 @@ export default function GamesTabScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: Colors.background },
-  content: { padding: 16, paddingBottom: 32 },
+  content: { padding: 16, paddingBottom: 36 },
   topRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 12,
+    marginBottom: 14,
   },
   heading: { fontSize: 18, fontWeight: '700', color: Colors.text },
   backBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4 },
-  backText: { fontSize: 15, fontWeight: '600', color: Colors.text },
+  backText: { fontSize: 14, fontWeight: '700', color: Colors.primary },
   xpPill: {
     backgroundColor: Colors.primaryLight,
+    borderWidth: 1,
+    borderColor: Colors.secondary,
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 99,
@@ -446,8 +605,8 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.primaryLight,
     borderWidth: 1,
     borderColor: Colors.secondary,
-    borderRadius: 12,
-    paddingVertical: 9,
+    borderRadius: 14,
+    paddingVertical: 10,
     paddingHorizontal: 12,
     marginBottom: 14,
   },
@@ -457,7 +616,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textAlign: 'center',
   },
-  menuList: { gap: 14 },
+  menuList: { gap: 13 },
   menuCard: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -466,98 +625,91 @@ const styles = StyleSheet.create({
     padding: 18,
     borderWidth: 1,
     borderColor: Colors.border,
+    shadowColor: Colors.shadow,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.14,
+    shadowRadius: 10,
+    elevation: 2,
   },
   iconBox: {
     width: 52,
     height: 52,
-    borderRadius: 14,
+    borderRadius: 15,
     backgroundColor: Colors.primaryLight,
+    borderWidth: 1,
+    borderColor: Colors.secondary,
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: 14,
   },
-  menuCardBody: { flex: 1 },
-  menuTag: { fontSize: 11, fontWeight: '700', color: Colors.primary },
+  menuBody: { flex: 1 },
+  menuTag: { fontSize: 10.5, fontWeight: '700', color: Colors.primary },
   menuTitle: { fontSize: 16, fontWeight: '700', color: Colors.text, marginTop: 2 },
-  menuDesc: { fontSize: 13, color: Colors.textMuted, marginTop: 4, lineHeight: 18 },
-  gameBox: { gap: 14 },
-  chipRow: { flexDirection: 'row', gap: 8 },
-  chip: {
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 99,
-    backgroundColor: Colors.surface,
-    borderWidth: 1,
-    borderColor: Colors.border,
-  },
-  chipActive: { backgroundColor: Colors.primary, borderColor: Colors.primary },
-  chipText: { fontSize: 13, fontWeight: '600', color: Colors.textMuted },
-  chipTextActive: { color: Colors.white },
-  todCard: {
+  menuDesc: { fontSize: 12.5, color: Colors.textMuted, marginTop: 4, lineHeight: 18 },
+  lobbyCard: {
     backgroundColor: Colors.surface,
     borderRadius: 22,
-    padding: 24,
-    alignItems: 'center',
+    padding: 22,
     borderWidth: 1,
     borderColor: Colors.border,
-    minHeight: 180,
-    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 10,
   },
-  todBadge: {
-    backgroundColor: Colors.surfaceMuted,
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-    borderRadius: 99,
-    marginBottom: 16,
-  },
-  todBadgeDare: { backgroundColor: Colors.primaryLight },
-  todBadgeText: { fontSize: 12, fontWeight: '700', color: Colors.primaryDark },
-  todPrompt: {
-    fontSize: 17,
-    fontWeight: '600',
-    color: Colors.text,
+  lobbyTitle: { fontSize: 18, fontWeight: '800', color: Colors.text },
+  lobbySub: {
+    fontSize: 13,
+    color: Colors.textMuted,
     textAlign: 'center',
-    lineHeight: 25,
+    lineHeight: 19,
   },
-  drawRow: { flexDirection: 'row', gap: 8 },
-  secondaryBtn: {
-    flex: 1,
-    backgroundColor: Colors.primaryLight,
-    paddingVertical: 11,
-    borderRadius: 12,
-    alignItems: 'center',
-  },
-  secondaryBtnText: { fontWeight: '700', color: Colors.primaryDark, fontSize: 14 },
-  outlineBtn: {
-    flex: 1,
-    backgroundColor: Colors.surface,
+  activeRoomBox: {
+    width: '100%',
+    backgroundColor: Colors.surfaceMuted,
+    borderRadius: 16,
+    padding: 14,
     borderWidth: 1,
-    borderColor: Colors.border,
-    paddingVertical: 11,
-    borderRadius: 12,
-    alignItems: 'center',
+    borderColor: Colors.secondary,
+    gap: 10,
+    marginTop: 6,
   },
-  outlineBtnText: { fontWeight: '700', color: Colors.text, fontSize: 14 },
-  primaryBtn: {
+  activeRoomLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: Colors.primaryDark,
+    textAlign: 'center',
+  },
+  joinBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
     backgroundColor: Colors.primary,
     paddingVertical: 13,
     borderRadius: 14,
-    alignItems: 'center',
   },
-  primaryBtnDisabled: { opacity: 0.5 },
-  primaryBtnText: { color: Colors.white, fontWeight: '700', fontSize: 15 },
-  scoreRow: { flexDirection: 'row', gap: 10 },
-  scoreCard: {
-    flex: 1,
-    backgroundColor: Colors.surface,
-    borderRadius: 14,
-    paddingVertical: 10,
+  joinBtnText: { color: Colors.white, fontWeight: '700', fontSize: 14 },
+  createBtn: {
+    width: '100%',
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: Colors.primaryLight,
     borderWidth: 1,
-    borderColor: Colors.border,
+    borderColor: Colors.secondary,
+    paddingVertical: 13,
+    borderRadius: 14,
+    marginTop: 4,
   },
-  scoreLabel: { fontSize: 12, color: Colors.textMuted, fontWeight: '600' },
-  scoreVal: { fontSize: 18, fontWeight: '700', color: Colors.text, marginTop: 2 },
+  createBtnText: { color: Colors.primaryDark, fontWeight: '700', fontSize: 14 },
+  arenaWrap: { gap: 14 },
+  primaryBtn: {
+    backgroundColor: Colors.primary,
+    paddingVertical: 14,
+    borderRadius: 14,
+    alignItems: 'center',
+  },
+  primaryBtnText: { color: Colors.white, fontWeight: '700', fontSize: 14 },
   turnStatus: {
     fontSize: 17,
     fontWeight: '700',
