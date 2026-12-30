@@ -23,9 +23,7 @@ import {
 } from '@/components/games/UnoCoupleGame';
 import {
   awardCoupleXp,
-  getOrCreateCoupleStats,
-  loadLocalProfile,
-  LocalCoupleProfile,
+  ensureCoupleContext,
 } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
@@ -52,11 +50,7 @@ const WIN_LINES = [
 ];
 
 export default function GamesTabScreen() {
-  const [profile, setProfile] = useState<LocalCoupleProfile>({
-    coupleCode: 'MYLOVE',
-    myName: 'Aku',
-    partnerName: 'Sayang',
-  });
+  const [myName, setMyName] = useState('Saya');
   const [myUserId, setMyUserId] = useState<string>('');
   const [stats, setStats] = useState<CoupleStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -78,7 +72,13 @@ export default function GamesTabScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      loadLocalProfile().then(setProfile);
+      ensureCoupleContext()
+        .then((ctx) => {
+          setMyName(ctx.me.display_name || 'Saya');
+          setMyUserId(ctx.userId);
+          setStats(ctx.couple);
+        })
+        .catch(() => {});
     }, [])
   );
 
@@ -113,25 +113,23 @@ export default function GamesTabScreen() {
     (async () => {
       setLoading(true);
       try {
-        const [{ data: userRes }, couple] = await Promise.all([
-          supabase.auth.getUser(),
-          getOrCreateCoupleStats(profile.coupleCode),
-        ]);
+        const ctx = await ensureCoupleContext();
         if (!active) return;
 
-        setMyUserId(userRes.user?.id ?? 'local-user');
-        setStats(couple);
-        await fetchLatestRooms(couple.id);
+        setMyUserId(ctx.userId);
+        setMyName(ctx.me.display_name || 'Saya');
+        setStats(ctx.couple);
+        await fetchLatestRooms(ctx.couple.id);
 
         channel = supabase
-          .channel(`games-online-${couple.id}`)
+          .channel(`games-online-${ctx.couple.id}`)
           .on(
             'postgres_changes',
             {
               event: '*',
               schema: 'public',
               table: 'game_rooms',
-              filter: `couple_id=eq.${couple.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             (payload) => {
               if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
@@ -141,7 +139,7 @@ export default function GamesTabScreen() {
                   [updatedRoom.game_type]: updatedRoom,
                 }));
               } else {
-                void fetchLatestRooms(couple.id);
+                void fetchLatestRooms(ctx.couple.id);
               }
             }
           )
@@ -151,7 +149,7 @@ export default function GamesTabScreen() {
               event: 'UPDATE',
               schema: 'public',
               table: 'couple_stats',
-              filter: `id=eq.${couple.id}`,
+              filter: `id=eq.${ctx.couple.id}`,
             },
             (payload) => {
               setStats(payload.new as CoupleStats);
@@ -170,7 +168,7 @@ export default function GamesTabScreen() {
       active = false;
       if (channel) supabase.removeChannel(channel);
     };
-  }, [profile.coupleCode, fetchLatestRooms]);
+  }, [fetchLatestRooms]);
 
   const grantWinnerXp = async (winnerLabel: string) => {
     if (!stats) return;
@@ -195,8 +193,8 @@ export default function GamesTabScreen() {
     try {
       const initialState =
         gameType === 'SNAKES_LADDERS'
-          ? createInitialSnakesState(myUserId, profile.myName)
-          : createWaitingUnoState(myUserId, profile.myName);
+          ? createInitialSnakesState(myUserId, myName)
+          : createWaitingUnoState(myUserId, myName);
 
       const { data, error } = await supabase
         .from('game_rooms')
@@ -248,13 +246,13 @@ export default function GamesTabScreen() {
         nextState = {
           ...sl,
           guestId: myUserId,
-          guestName: profile.myName,
+          guestName: myName,
           positions: { ...sl.positions, [myUserId]: 1 },
-          lastLog: `${profile.myName} bergabung! Giliran ${sl.hostName} melempar dadu.`,
+          lastLog: `${myName} bergabung! Giliran ${sl.hostName} melempar dadu.`,
         } satisfies SnakesLaddersState;
       } else {
         const uno = room.state as unknown as UnoRoomState;
-        nextState = attachGuestToUnoState(uno, myUserId, profile.myName);
+        nextState = attachGuestToUnoState(uno, myUserId, myName);
       }
 
       const { data, error } = await supabase
@@ -503,7 +501,7 @@ export default function GamesTabScreen() {
           <SnakesLaddersGame
             room={activeRoom as unknown as GameRoom<SnakesLaddersState>}
             myUserId={myUserId}
-            myName={profile.myName}
+            myName={myName}
             busy={busy}
             onUpdateRoom={(nextState, nextTurnId, winnerName) =>
               handleUpdateRoomState(activeRoom, nextState, nextTurnId, winnerName)
@@ -525,7 +523,7 @@ export default function GamesTabScreen() {
           <UnoCoupleGame
             room={activeRoom as unknown as GameRoom<UnoRoomState>}
             myUserId={myUserId}
-            myName={profile.myName}
+            myName={myName}
             busy={busy}
             onUpdateRoom={(nextState, nextTurnId, winnerName) =>
               handleUpdateRoomState(activeRoom, nextState, nextTurnId, winnerName)

@@ -16,6 +16,7 @@ jobs:
       CI: "true"
       EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
       EXPO_PUBLIC_SUPABASE_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_KEY }}
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
 
     steps:
       - name: Checkout repository
@@ -39,18 +40,23 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Bump version & Android versionCode for in-place APK update
+      - name: Bump version & Android versionCode (keep runtimeVersion consistent for expo-updates OTA)
         run: |
           node -e '
             const fs = require("fs");
             const appJson = JSON.parse(fs.readFileSync("app.json", "utf8"));
             const runNum = Number(process.env.GITHUB_RUN_NUMBER || 1);
             appJson.expo.version = `1.0.${runNum}`;
+            appJson.expo.runtimeVersion = appJson.expo.runtimeVersion || "1.0.0";
             appJson.expo.android = appJson.expo.android || {};
             appJson.expo.android.versionCode = runNum;
             fs.writeFileSync("app.json", JSON.stringify(appJson, null, 2));
-            console.log("Set version:", appJson.expo.version, "versionCode:", runNum);
+            console.log("Set version:", appJson.expo.version, "runtimeVersion:", appJson.expo.runtimeVersion, "versionCode:", runNum);
           '
+
+      - name: Publish OTA Update via EAS Update (if EXPO_TOKEN secret is set)
+        if: env.EXPO_TOKEN != ''
+        run: npx eas-cli@latest update --channel preview --message "Update #${{ github.run_number }}" --non-interactive
 
       - name: Generate Android native project (Expo Prebuild)
         run: npx expo prebuild --platform android --clean --no-install

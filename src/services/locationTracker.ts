@@ -3,7 +3,7 @@ import * as Battery from 'expo-battery';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
-import { getOrCreateCoupleStats, loadLocalProfile } from '@/lib/coupleSession';
+import { ensureCoupleContext } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
   calculateHaversineMeters,
@@ -12,12 +12,13 @@ import {
 } from '@/services/notifications';
 
 export const BACKGROUND_LOCATION_TASK = 'BACKGROUND_LOCATION_TASK';
-const TRACKING_CTX_KEY = 'mylove_location_tracking_ctx_v1';
+const TRACKING_CTX_KEY = 'mylove_location_tracking_ctx_v2';
 
 interface TrackingContext {
   userId: string;
   coupleId: string;
   displayName: string;
+  avatarUrl: string | null;
 }
 
 interface BackgroundLocationPayload {
@@ -35,23 +36,21 @@ async function getBatteryPercent(): Promise<number | null> {
   }
 }
 
-async function resolveTrackingContext(): Promise<TrackingContext | null> {
+async function resolveTrackingContext(forceRefresh = false): Promise<TrackingContext | null> {
   try {
-    const cached = await AsyncStorage.getItem(TRACKING_CTX_KEY);
-    if (cached) {
-      return JSON.parse(cached) as TrackingContext;
+    if (!forceRefresh) {
+      const cached = await AsyncStorage.getItem(TRACKING_CTX_KEY);
+      if (cached) {
+        return JSON.parse(cached) as TrackingContext;
+      }
     }
 
-    const { data } = await supabase.auth.getUser();
-    const user = data.user;
-    if (!user) return null;
-
-    const profile = await loadLocalProfile();
-    const couple = await getOrCreateCoupleStats(profile.coupleCode);
+    const ctxData = await ensureCoupleContext();
     const ctx: TrackingContext = {
-      userId: user.id,
-      coupleId: couple.id,
-      displayName: profile.myName,
+      userId: ctxData.userId,
+      coupleId: ctxData.couple.id,
+      displayName: ctxData.me.display_name || 'Saya',
+      avatarUrl: ctxData.me.avatar_url ?? null,
     };
     await AsyncStorage.setItem(TRACKING_CTX_KEY, JSON.stringify(ctx));
     return ctx;
@@ -113,6 +112,7 @@ async function pushLocationToSupabase(
       user_id: ctx.userId,
       couple_id: ctx.coupleId,
       display_name: ctx.displayName,
+      avatar_url: ctx.avatarUrl,
       latitude: coords.latitude,
       longitude: coords.longitude,
       battery_level: batteryLevel,
@@ -149,17 +149,46 @@ export async function isLocationSharingActive(): Promise<boolean> {
   }
 }
 
+/**
+ * Dipanggil paksa setiap aplikasi dibuka / kembali ke foreground (AppState === 'active')
+ */
+export async function fetchAndUpsertLocation(): Promise<void> {
+  if (Platform.OS === 'web' || !isSupabaseConfigured) return;
+  try {
+    const fg = await Location.getForegroundPermissionsAsync();
+    if (!fg.granted) return;
+
+    const active = await isLocationSharingActive();
+    if (!active) return;
+
+    const ctx = await resolveTrackingContext(true);
+    if (!ctx) return;
+
+    const pos = await Location.getCurrentPositionAsync({
+      accuracy: Location.Accuracy.Balanced,
+    });
+    if (pos?.coords) {
+      await pushLocationToSupabase(
+        {
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+        },
+        ctx
+      );
+    }
+  } catch {
+    // Abaikan jika GPS sedang tidak aktif
+  }
+}
+
 export async function saveMyHomeLocation(params: {
   homeLat: number;
   homeLng: number;
-  coupleId: string;
-  displayName: string;
   currentLat?: number;
   currentLng?: number;
 }): Promise<void> {
-  const { data } = await supabase.auth.getUser();
-  const user = data.user;
-  if (!user) throw new Error('Silakan login terlebih dahulu.');
+  const ctx = await resolveTrackingContext(true);
+  if (!ctx) throw new Error('Silakan login terlebih dahulu.');
 
   let curLat = params.currentLat;
   let curLng = params.currentLng;
@@ -186,9 +215,10 @@ export async function saveMyHomeLocation(params: {
 
   const { error } = await supabase.from('user_locations').upsert(
     {
-      user_id: user.id,
-      couple_id: params.coupleId,
-      display_name: params.displayName,
+      user_id: ctx.userId,
+      couple_id: ctx.coupleId,
+      display_name: ctx.displayName,
+      avatar_url: ctx.avatarUrl,
       latitude: finalLat,
       longitude: finalLng,
       battery_level: batteryLevel,
@@ -203,10 +233,24 @@ export async function saveMyHomeLocation(params: {
   if (error) throw error;
 }
 
-export async function startSharingLocation(options?: {
-  coupleId?: string;
-  displayName?: string;
-}): Promise<void> {
+export async function clearMyHomeLocation(): Promise<void> {
+  const ctx = await resolveTrackingContext(true);
+  if (!ctx) return;
+
+  const { error } = await supabase
+    .from('user_locations')
+    .update({
+      home_lat: null,
+      home_lng: null,
+      is_at_home: false,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', ctx.userId);
+
+  if (error) throw error;
+}
+
+export async function startSharingLocation(): Promise<void> {
   if (Platform.OS === 'web') {
     throw new Error('Background location hanya didukung di aplikasi Android/iOS.');
   }
@@ -223,23 +267,10 @@ export async function startSharingLocation(options?: {
     );
   }
 
-  const { data } = await supabase.auth.getUser();
-  const user = data.user;
-  if (!user) {
+  const ctx = await resolveTrackingContext(true);
+  if (!ctx) {
     throw new Error('Silakan login terlebih dahulu sebelum berbagi lokasi.');
   }
-
-  const profile = await loadLocalProfile();
-  const coupleId =
-    options?.coupleId ?? (await getOrCreateCoupleStats(profile.coupleCode)).id;
-  const displayName = options?.displayName ?? profile.myName;
-
-  const ctx: TrackingContext = {
-    userId: user.id,
-    coupleId,
-    displayName,
-  };
-  await AsyncStorage.setItem(TRACKING_CTX_KEY, JSON.stringify(ctx));
 
   const initialPos = await Location.getCurrentPositionAsync({
     accuracy: Location.Accuracy.Balanced,
@@ -262,10 +293,11 @@ export async function startSharingLocation(options?: {
     await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK);
   }
 
+  // Update tiap 5 menit (300000 ms) atau berpindah > 10 meter
   await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
     accuracy: Location.Accuracy.Balanced,
-    timeInterval: 15_000,
-    distanceInterval: 15,
+    timeInterval: 300_000,
+    distanceInterval: 10,
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
     foregroundService: {

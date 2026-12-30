@@ -11,19 +11,19 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { saveLocalProfile } from '@/lib/coupleSession';
+import { ensureCoupleContext } from '@/lib/coupleSession';
 import { supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
 
 export function AuthScreen() {
   const [isRegister, setIsRegister] = useState(false);
+  const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [myName, setMyName] = useState('');
-  const [partnerName, setPartnerName] = useState('');
-  const [coupleCode, setCoupleCode] = useState('MYLOVE');
   const [loading, setLoading] = useState(false);
-  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(
+    null
+  );
 
   const handleSubmit = async () => {
     const cleanEmail = email.trim();
@@ -35,9 +35,9 @@ export function AuthScreen() {
       return;
     }
 
-    if (isRegister && (!myName.trim() || coupleCode.trim().length < 3)) {
+    if (isRegister && !displayName.trim()) {
       setFeedback({
-        text: 'Nama panggilan & Kode Pasangan (min. 3 karakter) wajib diisi.',
+        text: 'Nama Profil wajib diisi.',
         isError: true,
       });
       return;
@@ -48,32 +48,20 @@ export function AuthScreen() {
 
     try {
       if (isRegister) {
+        const cleanName = displayName.trim();
         const { data, error } = await supabase.auth.signUp({
           email: cleanEmail,
           password,
           options: {
-            data: {
-              name: myName.trim(),
-              partner_name: partnerName.trim() || 'Sayang',
-              couple_code: coupleCode.trim().toUpperCase(),
-            },
+            data: { name: cleanName },
           },
         });
 
         if (error) throw error;
 
-        if (data.user) {
-          await saveLocalProfile(
-            {
-              coupleCode: coupleCode.trim().toUpperCase(),
-              myName: myName.trim(),
-              partnerName: partnerName.trim() || 'Sayang',
-            },
-            data.user.id
-          );
-        }
-
-        if (!data.session) {
+        if (data.session) {
+          await ensureCoupleContext(cleanName);
+        } else {
           setFeedback({
             text: 'Pendaftaran berhasil! Cek email untuk konfirmasi lalu login.',
             isError: false,
@@ -86,6 +74,7 @@ export function AuthScreen() {
           password,
         });
         if (error) throw error;
+        await ensureCoupleContext();
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Autentikasi gagal.';
@@ -111,36 +100,17 @@ export function AuthScreen() {
         />
         <Text style={styles.title}>My Love</Text>
         <Text style={styles.subtitle}>
-          {isRegister ? 'Buat akun & hubungkan kode pasangan' : 'Masuk ke ruang berdua'}
+          {isRegister ? 'Buat profil pribadimu' : 'Masuk ke ruang berdua'}
         </Text>
 
         <View style={styles.card}>
           {isRegister && (
             <>
-              <Text style={styles.label}>Nama Panggilan Kamu</Text>
+              <Text style={styles.label}>Nama Profil</Text>
               <TextInput
-                value={myName}
-                onChangeText={setMyName}
-                placeholder="Contoh: Budi"
-                placeholderTextColor={Colors.textMuted}
-                style={styles.input}
-              />
-
-              <Text style={styles.label}>Nama Panggilan Pasangan</Text>
-              <TextInput
-                value={partnerName}
-                onChangeText={setPartnerName}
-                placeholder="Contoh: Sari"
-                placeholderTextColor={Colors.textMuted}
-                style={styles.input}
-              />
-
-              <Text style={styles.label}>Kode Pasangan (sama di 2 HP)</Text>
-              <TextInput
-                value={coupleCode}
-                onChangeText={setCoupleCode}
-                autoCapitalize="characters"
-                placeholder="MYLOVE"
+                value={displayName}
+                onChangeText={setDisplayName}
+                placeholder="Nama kamu"
                 placeholderTextColor={Colors.textMuted}
                 style={styles.input}
               />
@@ -187,7 +157,9 @@ export function AuthScreen() {
             {loading ? (
               <ActivityIndicator color={Colors.white} />
             ) : (
-              <Text style={styles.submitText}>{isRegister ? 'Daftar' : 'Masuk'}</Text>
+              <Text style={styles.submitText}>
+                {isRegister ? 'Daftar' : 'Masuk'}
+              </Text>
             )}
           </Pressable>
 
@@ -219,11 +191,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 22,
     paddingVertical: 32,
   },
-  logoImage: {
-    width: 84,
-    height: 84,
-    alignSelf: 'center',
-  },
+  logoImage: { width: 84, height: 84, alignSelf: 'center' },
   title: {
     fontSize: 26,
     fontWeight: '800',

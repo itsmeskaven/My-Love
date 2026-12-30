@@ -3,17 +3,18 @@ import type { Session } from '@supabase/supabase-js';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, AppState, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthScreen } from '@/components/AuthScreen';
-import {
-  applyOtaUpdate,
-  checkAppUpdate,
-  getAutoUpdateEnabled,
-  installApkUpdate,
-} from '@/lib/appUpdater';
-import { getOrCreateCoupleStats, loadLocalProfile } from '@/lib/coupleSession';
+import { CallOverlayModal } from '@/components/CallOverlayModal';
+import { checkFetchAndReloadOta } from '@/lib/appUpdater';
+import { ensureCoupleContext } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  initCallSignaling,
+  teardownCallSignaling,
+} from '@/services/callService';
+import { fetchAndUpsertLocation } from '@/services/locationTracker';
 import {
   calculateHaversineMeters,
   HOME_GEOFENCE_METERS,
@@ -24,11 +25,17 @@ import {
 import { Colors } from '@/theme/colors';
 import { ChatMessage, UserLocation } from '@/types/models';
 
+interface PartnerLocSnapshot {
+  homeLat: number | null;
+  homeLng: number | null;
+  isAtHome: boolean | null;
+}
+
 export default function RootLayout() {
   const [session, setSession] = useState<Session | null>(null);
   const [initializing, setInitializing] = useState(isSupabaseConfigured);
-  const checkedOnLaunch = useRef(false);
-  const partnerAtHomeCache = useRef<Record<string, boolean>>({});
+  const checkedOtaOnBoot = useRef(false);
+  const partnerSnapshots = useRef<Record<string, PartnerLocSnapshot>>({});
 
   useEffect(() => {
     void initNotifications();
@@ -43,6 +50,9 @@ export default function RootLayout() {
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession);
       setInitializing(false);
+      if (!nextSession) {
+        teardownCallSignaling();
+      }
     });
 
     return () => {
@@ -50,7 +60,20 @@ export default function RootLayout() {
     };
   }, []);
 
-  // Global Realtime Watcher: Notifikasi Pesan Baru & Geofence Rumah 50m Pasangan
+  // Force update lokasi setiap aplikasi dibuka / kembali ke foreground
+  useEffect(() => {
+    if (!session?.user?.id) return;
+    void fetchAndUpsertLocation();
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void fetchAndUpsertLocation();
+      }
+    });
+    return () => sub.remove();
+  }, [session?.user?.id]);
+
+  // Global Realtime: Signaling Call, Notifikasi Chat, & Notifikasi Perubahan Lokasi/Rumah Pasangan
   useEffect(() => {
     const userId = session?.user?.id;
     if (!isSupabaseConfigured || !userId) return;
@@ -60,45 +83,58 @@ export default function RootLayout() {
 
     (async () => {
       try {
-        const profile = await loadLocalProfile();
-        const couple = await getOrCreateCoupleStats(profile.coupleCode);
+        const ctx = await ensureCoupleContext();
         if (!active) return;
 
-        // Seed state awal is_at_home pasangan agar tidak spam saat baru buka app
+        initCallSignaling({
+          coupleId: ctx.couple.id,
+          userId: ctx.userId,
+          myName: ctx.me.display_name || 'Saya',
+          myAvatar: ctx.me.avatar_url ?? null,
+        });
+
+        // Seed snapshot lokasi rumah & status is_at_home pasangan
         const { data: initialLocs } = await supabase
           .from('user_locations')
           .select('*')
-          .eq('couple_id', couple.id);
+          .eq('couple_id', ctx.couple.id);
 
         for (const loc of (initialLocs as UserLocation[]) ?? []) {
-          if (loc.user_id !== userId && loc.home_lat != null && loc.home_lng != null) {
-            const inside =
-              loc.is_at_home ??
-              calculateHaversineMeters(
-                loc.latitude,
-                loc.longitude,
-                loc.home_lat,
-                loc.home_lng
-              ) <= HOME_GEOFENCE_METERS;
-            partnerAtHomeCache.current[loc.user_id] = inside;
+          if (loc.user_id !== userId) {
+            const hasHome = loc.home_lat != null && loc.home_lng != null;
+            const atHome = hasHome
+              ? loc.is_at_home ??
+                calculateHaversineMeters(
+                  loc.latitude,
+                  loc.longitude,
+                  loc.home_lat!,
+                  loc.home_lng!
+                ) <= HOME_GEOFENCE_METERS
+              : null;
+
+            partnerSnapshots.current[loc.user_id] = {
+              homeLat: loc.home_lat ?? null,
+              homeLng: loc.home_lng ?? null,
+              isAtHome: atHome,
+            };
           }
         }
 
         channel = supabase
-          .channel(`global-alerts-${couple.id}`)
+          .channel(`global-alerts-${ctx.couple.id}`)
           .on(
             'postgres_changes',
             {
               event: 'INSERT',
               schema: 'public',
               table: 'messages',
-              filter: `couple_id=eq.${couple.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             (payload) => {
               const msg = payload.new as ChatMessage;
               const isFromPartner = msg.sender_id
                 ? msg.sender_id !== userId
-                : msg.sender_name !== profile.myName;
+                : msg.sender_name !== (ctx.me.display_name || '');
 
               if (
                 isFromPartner &&
@@ -118,52 +154,92 @@ export default function RootLayout() {
               event: '*',
               schema: 'public',
               table: 'user_locations',
-              filter: `couple_id=eq.${couple.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             (payload) => {
               if (payload.eventType !== 'INSERT' && payload.eventType !== 'UPDATE') {
                 return;
               }
               const loc = payload.new as UserLocation;
-              if (
-                loc.user_id === userId ||
-                loc.home_lat == null ||
-                loc.home_lng == null
-              ) {
+              if (loc.user_id === userId) return;
+
+              const name =
+                loc.display_name || ctx.partner?.display_name || 'Pasangan';
+              const prev = partnerSnapshots.current[loc.user_id];
+              const nextHomeLat = loc.home_lat ?? null;
+              const nextHomeLng = loc.home_lng ?? null;
+              const hasHome = nextHomeLat != null && nextHomeLng != null;
+
+              const nextIsAtHome = hasHome
+                ? typeof loc.is_at_home === 'boolean'
+                  ? loc.is_at_home
+                  : calculateHaversineMeters(
+                      loc.latitude,
+                      loc.longitude,
+                      nextHomeLat,
+                      nextHomeLng
+                    ) <= HOME_GEOFENCE_METERS
+                : null;
+
+              partnerSnapshots.current[loc.user_id] = {
+                homeLat: nextHomeLat,
+                homeLng: nextHomeLng,
+                isAtHome: nextIsAtHome,
+              };
+
+              if (!prev) return;
+
+              const hadHome = prev.homeLat != null && prev.homeLng != null;
+              if (!hadHome && hasHome) {
+                void sendLocalNotification(
+                  'Lokasi Rumah Baru 🏠',
+                  `${name} menetapkan lokasi rumahnya di peta.`
+                );
                 return;
               }
-
-              const dist = calculateHaversineMeters(
-                loc.latitude,
-                loc.longitude,
-                loc.home_lat,
-                loc.home_lng
-              );
-              const nowAtHome =
-                typeof loc.is_at_home === 'boolean'
-                  ? loc.is_at_home
-                  : dist <= HOME_GEOFENCE_METERS;
-
-              const prevAtHome = partnerAtHomeCache.current[loc.user_id];
-              partnerAtHomeCache.current[loc.user_id] = nowAtHome;
-
-              // Hanya kirim notifikasi jika status berpindah (masuk/keluar radius 50m)
-              if (typeof prevAtHome === 'boolean' && prevAtHome !== nowAtHome) {
-                const name = loc.display_name || profile.partnerName;
+              if (hadHome && !hasHome) {
                 void sendLocalNotification(
-                  nowAtHome
-                    ? `${name} sudah sampai di rumah 🏠`
-                    : `${name} baru saja keluar dari rumah`,
-                  nowAtHome
+                  'Lokasi Rumah Dihapus 🏠',
+                  `${name} menghapus titik lokasi rumahnya.`
+                );
+                return;
+              }
+              if (hadHome && hasHome) {
+                const homeMovedMeters = calculateHaversineMeters(
+                  prev.homeLat!,
+                  prev.homeLng!,
+                  nextHomeLat,
+                  nextHomeLng
+                );
+                if (homeMovedMeters > 5) {
+                  void sendLocalNotification(
+                    'Lokasi Rumah Diperbarui 🏠',
+                    `${name} memperbarui titik lokasi rumahnya.`
+                  );
+                  return;
+                }
+              }
+
+              if (
+                hasHome &&
+                typeof prev.isAtHome === 'boolean' &&
+                typeof nextIsAtHome === 'boolean' &&
+                prev.isAtHome !== nextIsAtHome
+              ) {
+                void sendLocalNotification(
+                  nextIsAtHome
+                    ? `${name} sampai di rumah 🏠`
+                    : `${name} keluar dari rumah 🚗`,
+                  nextIsAtHome
                     ? `${name} telah masuk radius 50m lokasi rumah.`
-                    : `${name} baru saja meninggalkan radius 50m lokasi rumah.`
+                    : `${name} baru saja keluar dari radius 50m lokasi rumah.`
                 );
               }
             }
           )
           .subscribe();
       } catch {
-        // Abaikan saat belum terhubung ke couple room
+        // Abaikan jika belum ada koneksi
       }
     })();
 
@@ -173,42 +249,11 @@ export default function RootLayout() {
     };
   }, [session?.user?.id]);
 
+  // Cek & pasang OTA otomatis di latar belakang saat aplikasi dibuka
   useEffect(() => {
-    if (initializing || checkedOnLaunch.current) return;
-    checkedOnLaunch.current = true;
-
-    (async () => {
-      const autoEnabled = await getAutoUpdateEnabled();
-      if (!autoEnabled) return;
-
-      try {
-        const res = await checkAppUpdate();
-        if (res.kind === 'ota_available') {
-          Alert.alert(
-            'Pembaruan Tersedia',
-            'Versi terbaru siap diterapkan langsung tanpa install ulang.',
-            [
-              { text: 'Nanti', style: 'cancel' },
-              { text: 'Muat Ulang', onPress: () => void applyOtaUpdate() },
-            ]
-          );
-        } else if (res.kind === 'apk_available') {
-          Alert.alert(
-            `Update Baru v${res.latestVersion}`,
-            'Versi baru tersedia di GitHub! Update langsung tanpa perlu hapus aplikasi.',
-            [
-              { text: 'Nanti', style: 'cancel' },
-              {
-                text: 'Update Sekarang',
-                onPress: () => void installApkUpdate(res.downloadUrl),
-              },
-            ]
-          );
-        }
-      } catch {
-        // Abaikan error cek otomatis saat offline
-      }
-    })();
+    if (initializing || checkedOtaOnBoot.current) return;
+    checkedOtaOnBoot.current = true;
+    void checkFetchAndReloadOta().catch(() => {});
   }, [initializing]);
 
   return (
@@ -221,33 +266,44 @@ export default function RootLayout() {
       ) : isSupabaseConfigured && !session ? (
         <AuthScreen />
       ) : (
-        <Stack
-          screenOptions={{
-            headerShown: false,
-            headerStyle: { backgroundColor: Colors.surface },
-            headerTintColor: Colors.primary,
-            headerTitleStyle: { color: Colors.text, fontWeight: '700' },
-            headerShadowVisible: false,
-          }}
-        >
-          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-          <Stack.Screen
-            name="savings"
-            options={{
-              headerShown: true,
-              title: 'Tabungan Pasangan',
-              headerBackTitle: 'Home',
+        <>
+          <Stack
+            screenOptions={{
+              headerShown: false,
+              headerStyle: { backgroundColor: Colors.surface },
+              headerTintColor: Colors.primary,
+              headerTitleStyle: { color: Colors.text, fontWeight: '700' },
+              headerShadowVisible: false,
             }}
-          />
-          <Stack.Screen
-            name="calendar"
-            options={{
-              headerShown: true,
-              title: 'Kalender Pasangan',
-              headerBackTitle: 'Home',
-            }}
-          />
-        </Stack>
+          >
+            <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+            <Stack.Screen
+              name="profile"
+              options={{
+                headerShown: true,
+                title: 'Profil Saya',
+                headerBackTitle: 'Home',
+              }}
+            />
+            <Stack.Screen
+              name="savings"
+              options={{
+                headerShown: true,
+                title: 'Tabungan Pasangan',
+                headerBackTitle: 'Home',
+              }}
+            />
+            <Stack.Screen
+              name="calendar"
+              options={{
+                headerShown: true,
+                title: 'Kalender Pasangan',
+                headerBackTitle: 'Home',
+              }}
+            />
+          </Stack>
+          <CallOverlayModal />
+        </>
       )}
     </SafeAreaProvider>
   );

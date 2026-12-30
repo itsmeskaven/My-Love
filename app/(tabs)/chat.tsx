@@ -1,15 +1,13 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
-import * as ImagePicker from 'expo-image-picker';
 import { Tabs, useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
   FlatList,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -20,12 +18,11 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   awardCoupleXp,
-  getOrCreateCoupleStats,
-  loadLocalProfile,
-  LocalCoupleProfile,
-  saveLocalProfile,
+  ensureCoupleContext,
+  fetchCoupleMembersPair,
 } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import { CallType, startOutgoingCall } from '@/services/callService';
 import {
   isChatScreenFocused,
   setChatScreenFocused,
@@ -39,7 +36,6 @@ import {
   MessageType,
   XP_REWARDS,
 } from '@/types/models';
-import { compressAndUploadAvatar } from '@/utils/mediaCompressor';
 
 const REACTION_OPTIONS = ['❤️', '🥰', '😂', '🥺', '🔥', '👍'];
 
@@ -61,27 +57,15 @@ export default function ChatTabScreen() {
   const listRef = useRef<FlatList<ChatMessage>>(null);
 
   const [myUserId, setMyUserId] = useState<string | null>(null);
-  const [profile, setProfile] = useState<LocalCoupleProfile>({
-    coupleCode: 'MYLOVE',
-    myName: 'Aku',
-    partnerName: 'Sayang',
-  });
+  const [me, setMe] = useState<CoupleMemberProfile | null>(null);
+  const [partner, setPartner] = useState<CoupleMemberProfile | null>(null);
   const [stats, setStats] = useState<CoupleStats | null>(null);
-  const [members, setMembers] = useState<CoupleMemberProfile[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [loading, setLoading] = useState(true);
-  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [showQuickBar, setShowQuickBar] = useState(false);
   const [reactionTarget, setReactionTarget] = useState<ChatMessage | null>(null);
 
-  // Modal pengaturan identitas & foto profil
-  const [showSetupModal, setShowSetupModal] = useState(false);
-  const [draftMyName, setDraftMyName] = useState('');
-  const [draftPartnerName, setDraftPartnerName] = useState('');
-  const [draftCode, setDraftCode] = useState('');
-
-  // Animasi skala spring untuk Poke / Interactive Emoji
   const burstScale = useRef(new Animated.Value(0)).current;
   const [burstInfo, setBurstInfo] = useState<{ emoji: string; label: string } | null>(null);
   const burstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -111,47 +95,28 @@ export default function ChatTabScreen() {
   );
 
   const markUnreadFromPartnerAsRead = useCallback(
-    async (coupleId: string, uid: string | null, myName: string) => {
-      if (!isSupabaseConfigured) return;
-      const nowIso = new Date().toISOString();
-
-      let query = supabase
+    async (coupleId: string, uid: string | null) => {
+      if (!isSupabaseConfigured || !uid) return;
+      await supabase
         .from('messages')
-        .update({ status: 'read', read_at: nowIso })
+        .update({ status: 'read', read_at: new Date().toISOString() })
         .eq('couple_id', coupleId)
+        .neq('sender_id', uid)
         .neq('status', 'read');
-
-      if (uid) {
-        query = query.or(`sender_id.neq.${uid},and(sender_id.is.null,sender_name.neq.${myName})`);
-      } else {
-        query = query.neq('sender_name', myName);
-      }
-
-      await query;
     },
     []
   );
 
-  const fetchMembers = useCallback(async (coupleId: string) => {
-    const { data } = await supabase
-      .from('couple_members')
-      .select('*')
-      .eq('couple_id', coupleId);
-    if (data) {
-      setMembers(data as CoupleMemberProfile[]);
-    }
-  }, []);
-
   useFocusEffect(
     useCallback(() => {
       setChatScreenFocused(true);
-      loadLocalProfile().then((p) => {
-        setProfile(p);
-        if (stats?.id) {
-          void markUnreadFromPartnerAsRead(stats.id, myUserId, p.myName);
-        }
-      });
-
+      if (stats?.id && myUserId) {
+        void markUnreadFromPartnerAsRead(stats.id, myUserId);
+        void fetchCoupleMembersPair(stats.id, myUserId).then((pair) => {
+          if (pair.me) setMe(pair.me);
+          setPartner(pair.partner);
+        });
+      }
       return () => {
         setChatScreenFocused(false);
       };
@@ -170,31 +135,18 @@ export default function ChatTabScreen() {
     async function setupRoom() {
       setLoading(true);
       try {
-        const [{ data: userRes }, couple] = await Promise.all([
-          supabase.auth.getUser(),
-          getOrCreateCoupleStats(profile.coupleCode),
-        ]);
+        const ctx = await ensureCoupleContext();
         if (!active) return;
 
-        const uid = userRes.user?.id ?? null;
-        setMyUserId(uid);
-        setStats(couple);
-
-        // Sinkronkan display_name saya ke couple_members
-        if (uid) {
-          await supabase
-            .from('couple_members')
-            .update({ display_name: profile.myName })
-            .eq('couple_id', couple.id)
-            .eq('user_id', uid);
-        }
-
-        await fetchMembers(couple.id);
+        setMyUserId(ctx.userId);
+        setMe(ctx.me);
+        setPartner(ctx.partner);
+        setStats(ctx.couple);
 
         const { data: initialMsgs, error: msgErr } = await supabase
           .from('messages')
           .select('*')
-          .eq('couple_id', couple.id)
+          .eq('couple_id', ctx.couple.id)
           .order('created_at', { ascending: true })
           .limit(150);
 
@@ -203,18 +155,18 @@ export default function ChatTabScreen() {
         setMessages((initialMsgs as ChatMessage[]) ?? []);
 
         if (isChatScreenFocused()) {
-          void markUnreadFromPartnerAsRead(couple.id, uid, profile.myName);
+          void markUnreadFromPartnerAsRead(ctx.couple.id, ctx.userId);
         }
 
         realtimeChannel = supabase
-          .channel(`room-chat-${couple.id}`)
+          .channel(`room-chat-${ctx.couple.id}`)
           .on(
             'postgres_changes',
             {
               event: '*',
               schema: 'public',
               table: 'messages',
-              filter: `couple_id=eq.${couple.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             (payload) => {
               if (payload.eventType === 'INSERT') {
@@ -223,11 +175,7 @@ export default function ChatTabScreen() {
                   prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
                 );
 
-                const isFromPartner = uid
-                  ? incoming.sender_id !== uid
-                  : incoming.sender_name !== profile.myName;
-
-                if (isFromPartner) {
+                if (incoming.sender_id && incoming.sender_id !== ctx.userId) {
                   if (incoming.message_type !== 'TEXT') {
                     const emoji = incoming.message_type === 'POKE' ? '👉' : '💖';
                     triggerSpringBurst(
@@ -236,7 +184,7 @@ export default function ChatTabScreen() {
                     );
                   }
                   if (isChatScreenFocused()) {
-                    void markUnreadFromPartnerAsRead(couple.id, uid, profile.myName);
+                    void markUnreadFromPartnerAsRead(ctx.couple.id, ctx.userId);
                   }
                 }
               } else if (payload.eventType === 'UPDATE') {
@@ -258,7 +206,7 @@ export default function ChatTabScreen() {
               event: 'UPDATE',
               schema: 'public',
               table: 'couple_stats',
-              filter: `id=eq.${couple.id}`,
+              filter: `id=eq.${ctx.couple.id}`,
             },
             (payload) => {
               setStats(payload.new as CoupleStats);
@@ -270,10 +218,15 @@ export default function ChatTabScreen() {
               event: '*',
               schema: 'public',
               table: 'couple_members',
-              filter: `couple_id=eq.${couple.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
-            () => {
-              void fetchMembers(couple.id);
+            async () => {
+              const pair = await fetchCoupleMembersPair(
+                ctx.couple.id,
+                ctx.userId
+              );
+              if (pair.me) setMe(pair.me);
+              setPartner(pair.partner);
             }
           )
           .subscribe();
@@ -293,73 +246,23 @@ export default function ChatTabScreen() {
         supabase.removeChannel(realtimeChannel);
       }
     };
-  }, [
-    profile.coupleCode,
-    profile.myName,
-    fetchMembers,
-    markUnreadFromPartnerAsRead,
-    triggerSpringBurst,
-  ]);
+  }, [markUnreadFromPartnerAsRead, triggerSpringBurst]);
 
-  const myMember = useMemo(
-    () => members.find((m) => m.user_id === myUserId) ?? null,
-    [members, myUserId]
-  );
+  const myName = me?.display_name || 'Saya';
+  const partnerName = partner?.display_name || 'Pasangan';
+  const myAvatarUrl = me?.avatar_url ?? null;
+  const partnerAvatarUrl = partner?.avatar_url ?? null;
 
-  const partnerMember = useMemo(
-    () => members.find((m) => m.user_id !== myUserId) ?? null,
-    [members, myUserId]
-  );
-
-  const myAvatarUrl = myMember?.avatar_url ?? null;
-  const partnerAvatarUrl = partnerMember?.avatar_url ?? null;
-
-  const handlePickAndUploadAvatar = async () => {
-    if (!stats || !myUserId || uploadingAvatar) return;
-
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Izin Galeri Diperlukan', 'Izinkan galeri untuk memilih foto profil.');
-      return;
-    }
-
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 1,
-    });
-    if (res.canceled || res.assets.length === 0) return;
-
-    setUploadingAvatar(true);
+  const handleStartCall = async (callType: CallType) => {
     try {
-      const avatarUrl = await compressAndUploadAvatar(
-        res.assets[0].uri,
-        stats.id,
-        myUserId
-      );
-
-      const { error } = await supabase
-        .from('couple_members')
-        .update({
-          display_name: profile.myName,
-          avatar_url: avatarUrl,
-        })
-        .eq('couple_id', stats.id)
-        .eq('user_id', myUserId);
-
-      if (error) throw error;
-
-      await supabase.auth.updateUser({
-        data: { avatar_url: avatarUrl },
+      await startOutgoingCall({
+        callType,
+        partnerName,
+        partnerAvatar: partnerAvatarUrl,
       });
-
-      await fetchMembers(stats.id);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal mengunggah foto profil.';
-      Alert.alert('Foto Profil', msg);
-    } finally {
-      setUploadingAvatar(false);
+      const msg = err instanceof Error ? err.message : 'Gagal memulai panggilan.';
+      Alert.alert('Panggilan', msg);
     }
   };
 
@@ -381,13 +284,12 @@ export default function ChatTabScreen() {
       );
     }
 
-    // Optimistic message dengan status 'pending' (⏳)
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const optimisticMsg: ChatMessage = {
       id: tempId,
       couple_id: stats.id,
       sender_id: myUserId,
-      sender_name: profile.myName,
+      sender_name: myName,
       text: trimmed,
       message_type: type,
       reaction: null,
@@ -403,7 +305,7 @@ export default function ChatTabScreen() {
       .insert({
         couple_id: stats.id,
         sender_id: myUserId,
-        sender_name: profile.myName,
+        sender_name: myName,
         text: trimmed,
         message_type: type,
         status: 'delivered',
@@ -452,37 +354,11 @@ export default function ChatTabScreen() {
     }
   };
 
-  const openProfileModal = () => {
-    setDraftMyName(profile.myName);
-    setDraftPartnerName(profile.partnerName);
-    setDraftCode(profile.coupleCode);
-    setShowSetupModal(true);
-  };
-
-  const handleSaveProfile = async () => {
-    const saved = await saveLocalProfile({
-      coupleCode: draftCode,
-      myName: draftMyName,
-      partnerName: draftPartnerName,
-    });
-    setProfile(saved);
-    if (stats && myUserId) {
-      await supabase
-        .from('couple_members')
-        .update({ display_name: saved.myName })
-        .eq('couple_id', stats.id)
-        .eq('user_id', myUserId);
-      await fetchMembers(stats.id);
-    }
-    setShowSetupModal(false);
-  };
-
   const level = stats?.level ?? 1;
   const currentXp = stats?.current_xp ?? 0;
   const targetXp = getTargetXp(level);
   const xpRatio = Math.min(1, Math.max(0, currentXp / targetXp));
   const streakDays = stats?.streak_days ?? 0;
-  const shownPartnerName = partnerMember?.display_name || profile.partnerName;
 
   return (
     <KeyboardAvoidingView
@@ -492,7 +368,7 @@ export default function ChatTabScreen() {
     >
       <Tabs.Screen options={{ headerShown: false }} />
 
-      {/* Header Pasangan, Avatar, Level, Streak & XP Bar */}
+      {/* Header Pasangan + Tombol Voice Call & Video Call */}
       <View style={[styles.header, { paddingTop: insets.top + 10 }]}>
         <View style={styles.headerTopRow}>
           <Pressable
@@ -503,29 +379,40 @@ export default function ChatTabScreen() {
             <Ionicons name="chevron-back" size={22} color={Colors.primary} />
           </Pressable>
 
-          <Pressable style={styles.partnerRow} onPress={openProfileModal}>
+          <Pressable
+            style={styles.partnerRow}
+            onPress={() => router.navigate('/profile')}
+          >
             <AvatarBadge
               uri={partnerAvatarUrl}
-              fallbackName={shownPartnerName}
-              size={40}
+              fallbackName={partnerName}
+              size={38}
             />
             <View style={styles.partnerInfo}>
               <Text style={styles.partnerName} numberOfLines={1}>
-                {shownPartnerName}
+                {partnerName}
               </Text>
-              <Text style={styles.coupleCodeSub}>
-                Kode: {profile.coupleCode} · Foto & Profil ✎
+              <Text style={styles.subStats}>
+                Lv.{level} · 🔥 {streakDays} Hari
               </Text>
             </View>
           </Pressable>
 
-          <View style={styles.badgesRow}>
-            <View style={styles.streakBadge}>
-              <Text style={styles.streakText}>🔥 {streakDays}</Text>
-            </View>
-            <View style={styles.levelBadge}>
-              <Text style={styles.levelText}>Lv.{level}</Text>
-            </View>
+          <View style={styles.callActionsRow}>
+            <Pressable
+              onPress={() => void handleStartCall('voice')}
+              style={styles.callIconBtn}
+              hitSlop={6}
+            >
+              <Ionicons name="call" size={19} color={Colors.primary} />
+            </Pressable>
+            <Pressable
+              onPress={() => void handleStartCall('video')}
+              style={styles.callIconBtn}
+              hitSlop={6}
+            >
+              <Ionicons name="videocam" size={20} color={Colors.primary} />
+            </Pressable>
           </View>
         </View>
 
@@ -556,7 +443,7 @@ export default function ChatTabScreen() {
           ListEmptyComponent={
             <View style={styles.emptyBox}>
               <Text style={styles.emptyText}>
-                Mulai sapa {shownPartnerName} atau kirim Poke untuk dapat XP! 💕
+                Mulai sapa {partnerName} atau tekan ikon telepon/video di atas! 💕
               </Text>
             </View>
           }
@@ -564,13 +451,14 @@ export default function ChatTabScreen() {
             const isMine = myUserId
               ? item.sender_id
                 ? item.sender_id === myUserId
-                : item.sender_name === profile.myName
-              : item.sender_name === profile.myName;
+                : item.sender_name === myName
+              : item.sender_name === myName;
 
             return (
               <MessageBubble
                 item={item}
                 isMine={isMine}
+                displaySenderName={isMine ? myName : partnerName}
                 avatarUrl={isMine ? myAvatarUrl : partnerAvatarUrl}
                 onLongPress={() => setReactionTarget(item)}
               />
@@ -672,90 +560,6 @@ export default function ChatTabScreen() {
           </Animated.View>
         </View>
       )}
-
-      {/* Modal Foto Profil & Pengaturan Pasangan */}
-      <Modal
-        visible={showSetupModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowSetupModal(false)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Foto Profil & Ruang Pasangan</Text>
-
-            <View style={styles.avatarEditorRow}>
-              <AvatarBadge
-                uri={myAvatarUrl}
-                fallbackName={profile.myName}
-                size={56}
-              />
-              <Pressable
-                onPress={handlePickAndUploadAvatar}
-                disabled={uploadingAvatar}
-                style={styles.uploadAvatarBtn}
-              >
-                {uploadingAvatar ? (
-                  <ActivityIndicator size="small" color={Colors.primaryDark} />
-                ) : (
-                  <>
-                    <Ionicons name="camera" size={17} color={Colors.primaryDark} />
-                    <Text style={styles.uploadAvatarText}>
-                      {myAvatarUrl ? 'Ganti Foto Profil' : 'Upload Foto Profil'}
-                    </Text>
-                  </>
-                )}
-              </Pressable>
-            </View>
-
-            <Text style={styles.fieldLabel}>Nama Panggilan Kamu</Text>
-            <TextInput
-              value={draftMyName}
-              onChangeText={setDraftMyName}
-              style={styles.modalInput}
-              placeholder="Contoh: Budi"
-            />
-
-            <Text style={styles.fieldLabel}>Nama Panggilan Pasangan</Text>
-            <TextInput
-              value={draftPartnerName}
-              onChangeText={setDraftPartnerName}
-              style={styles.modalInput}
-              placeholder="Contoh: Sari"
-            />
-
-            <Text style={styles.fieldLabel}>Kode Pasangan (sama di 2 HP)</Text>
-            <TextInput
-              value={draftCode}
-              onChangeText={setDraftCode}
-              autoCapitalize="characters"
-              style={styles.modalInput}
-              placeholder="MYLOVE"
-            />
-
-            <View style={styles.modalActions}>
-              <Pressable
-                style={styles.logoutBtn}
-                onPress={async () => {
-                  setShowSetupModal(false);
-                  await supabase.auth.signOut();
-                }}
-              >
-                <Text style={styles.logoutBtnText}>Logout</Text>
-              </Pressable>
-              <Pressable
-                style={styles.cancelBtn}
-                onPress={() => setShowSetupModal(false)}
-              >
-                <Text style={styles.cancelBtnText}>Batal</Text>
-              </Pressable>
-              <Pressable style={styles.saveBtn} onPress={handleSaveProfile}>
-                <Text style={styles.saveBtnText}>Simpan</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -802,11 +606,13 @@ function AvatarBadge({
 function MessageBubble({
   item,
   isMine,
+  displaySenderName,
   avatarUrl,
   onLongPress,
 }: {
   item: ChatMessage;
   isMine: boolean;
+  displaySenderName: string;
   avatarUrl: string | null;
   onLongPress: () => void;
 }) {
@@ -843,7 +649,7 @@ function MessageBubble({
         <View style={styles.bubbleAvatarLeft}>
           <AvatarBadge
             uri={avatarUrl}
-            fallbackName={item.sender_name}
+            fallbackName={displaySenderName}
             size={28}
           />
         </View>
@@ -867,7 +673,7 @@ function MessageBubble({
                 : styles.bubblePartner,
           ]}
         >
-          {!isMine && <Text style={styles.senderTag}>{item.sender_name}</Text>}
+          {!isMine && <Text style={styles.senderTag}>{displaySenderName}</Text>}
           <Text
             style={[
               styles.msgText,
@@ -925,7 +731,7 @@ function MessageBubble({
         <View style={styles.bubbleAvatarRight}>
           <AvatarBadge
             uri={avatarUrl}
-            fallbackName={item.sender_name}
+            fallbackName={displaySenderName}
             size={28}
           />
         </View>
@@ -973,22 +779,18 @@ const styles = StyleSheet.create({
   avatarText: { fontWeight: '700', color: Colors.primaryDark },
   partnerInfo: { marginLeft: 10, flex: 1 },
   partnerName: { fontSize: 15.5, fontWeight: '700', color: Colors.text },
-  coupleCodeSub: { fontSize: 11, color: Colors.textMuted, marginTop: 1 },
-  badgesRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  streakBadge: {
+  subStats: { fontSize: 11.5, color: Colors.textMuted, marginTop: 1, fontWeight: '600' },
+  callActionsRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  callIconBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     backgroundColor: Colors.primaryLight,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 99,
+    borderWidth: 1,
+    borderColor: Colors.secondary,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  streakText: { fontSize: 11.5, fontWeight: '700', color: Colors.primaryDark },
-  levelBadge: {
-    backgroundColor: Colors.primary,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 99,
-  },
-  levelText: { fontSize: 11.5, fontWeight: '700', color: Colors.white },
   xpRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8, gap: 8 },
   xpTrack: {
     flex: 1,
@@ -1166,65 +968,4 @@ const styles = StyleSheet.create({
     color: Colors.primaryDark,
     textAlign: 'center',
   },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(59,43,46,0.45)',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  modalCard: {
-    backgroundColor: Colors.surface,
-    borderRadius: 20,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: Colors.border,
-  },
-  modalTitle: { fontSize: 17, fontWeight: '700', color: Colors.text, marginBottom: 12 },
-  avatarEditorRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    marginBottom: 8,
-  },
-  uploadAvatarBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: Colors.primaryLight,
-    borderWidth: 1,
-    borderColor: Colors.secondary,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderRadius: 12,
-  },
-  uploadAvatarText: { fontSize: 13, fontWeight: '700', color: Colors.primaryDark },
-  fieldLabel: { fontSize: 12, fontWeight: '600', color: Colors.textMuted, marginTop: 8 },
-  modalInput: {
-    marginTop: 4,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 14,
-    color: Colors.text,
-  },
-  modalActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: 10,
-    marginTop: 18,
-  },
-  logoutBtn: { marginRight: 'auto', paddingVertical: 9, paddingHorizontal: 6 },
-  logoutBtnText: { color: Colors.error, fontWeight: '700' },
-  cancelBtn: { paddingHorizontal: 14, paddingVertical: 9 },
-  cancelBtnText: { color: Colors.textMuted, fontWeight: '600' },
-  saveBtn: {
-    backgroundColor: Colors.primary,
-    paddingHorizontal: 18,
-    paddingVertical: 9,
-    borderRadius: 12,
-  },
-  saveBtnText: { color: Colors.white, fontWeight: '700' },
 });

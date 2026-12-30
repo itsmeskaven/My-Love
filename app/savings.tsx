@@ -11,7 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { getOrCreateCoupleStats, loadLocalProfile } from '@/lib/coupleSession';
+import { ensureCoupleContext } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
 import { CoupleStats, SavingsGoal, SavingsTransaction } from '@/types/models';
@@ -80,27 +80,24 @@ export default function SavingsScreen() {
     (async () => {
       setLoading(true);
       try {
-        const profile = await loadLocalProfile();
+        const ctx = await ensureCoupleContext();
         if (!active) return;
-        setMyName(profile.myName);
-
-        const stats = await getOrCreateCoupleStats(profile.coupleCode);
-        if (!active) return;
-        setCouple(stats);
-        await fetchSavingsData(stats.id);
+        setMyName(ctx.me.display_name || 'Saya');
+        setCouple(ctx.couple);
+        await fetchSavingsData(ctx.couple.id);
 
         channel = supabase
-          .channel(`savings-room-${stats.id}`)
+          .channel(`savings-room-${ctx.couple.id}`)
           .on(
             'postgres_changes',
             {
               event: '*',
               schema: 'public',
               table: 'savings_goals',
-              filter: `couple_id=eq.${stats.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             () => {
-              void fetchSavingsData(stats.id);
+              void fetchSavingsData(ctx.couple.id);
             }
           )
           .on(
@@ -109,10 +106,10 @@ export default function SavingsScreen() {
               event: '*',
               schema: 'public',
               table: 'savings_transactions',
-              filter: `couple_id=eq.${stats.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             () => {
-              void fetchSavingsData(stats.id);
+              void fetchSavingsData(ctx.couple.id);
             }
           )
           .subscribe();

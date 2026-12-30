@@ -1,67 +1,15 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { supabase } from '@/lib/supabase';
-import { applyXpAndLevelUp, CoupleStats } from '@/types/models';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  applyXpAndLevelUp,
+  CoupleMemberProfile,
+  CoupleStats,
+} from '@/types/models';
 
-const SESSION_STORAGE_KEY = 'mylove_couple_profile_v1';
-
-export interface LocalCoupleProfile {
-  coupleCode: string;
-  myName: string;
-  partnerName: string;
-}
-
-const DEFAULT_PROFILE: LocalCoupleProfile = {
-  coupleCode: 'MYLOVE',
-  myName: 'Aku',
-  partnerName: 'Sayang',
-};
-
-function storageKeyForUser(userId?: string | null): string {
-  return userId ? `${SESSION_STORAGE_KEY}_${userId}` : SESSION_STORAGE_KEY;
-}
-
-export async function loadLocalProfile(): Promise<LocalCoupleProfile> {
-  try {
-    const { data } = await supabase.auth.getUser();
-    const user = data.user;
-    const meta = (user?.user_metadata ?? {}) as Record<string, string | undefined>;
-    const fallbackName =
-      meta.name || user?.email?.split('@')[0] || DEFAULT_PROFILE.myName;
-    const fallbackPartner = meta.partner_name || DEFAULT_PROFILE.partnerName;
-    const fallbackCode = (meta.couple_code || DEFAULT_PROFILE.coupleCode).toUpperCase();
-
-    const raw = await AsyncStorage.getItem(storageKeyForUser(user?.id));
-    if (!raw) {
-      return {
-        coupleCode: fallbackCode,
-        myName: fallbackName,
-        partnerName: fallbackPartner,
-      };
-    }
-    const parsed = JSON.parse(raw) as Partial<LocalCoupleProfile>;
-    return {
-      coupleCode: (parsed.coupleCode || fallbackCode).trim().toUpperCase(),
-      myName: (parsed.myName || fallbackName).trim(),
-      partnerName: (parsed.partnerName || fallbackPartner).trim(),
-    };
-  } catch {
-    return DEFAULT_PROFILE;
-  }
-}
-
-export async function saveLocalProfile(
-  profile: LocalCoupleProfile,
-  explicitUserId?: string
-): Promise<LocalCoupleProfile> {
-  const userId =
-    explicitUserId ?? (await supabase.auth.getUser()).data.user?.id ?? null;
-  const normalized: LocalCoupleProfile = {
-    coupleCode: (profile.coupleCode || 'MYLOVE').trim().toUpperCase(),
-    myName: (profile.myName || 'Aku').trim(),
-    partnerName: (profile.partnerName || 'Sayang').trim(),
-  };
-  await AsyncStorage.setItem(storageKeyForUser(userId), JSON.stringify(normalized));
-  return normalized;
+export interface CoupleContextData {
+  userId: string;
+  couple: CoupleStats;
+  me: CoupleMemberProfile;
+  partner: CoupleMemberProfile | null;
 }
 
 function getTodayIsoLocal(): string {
@@ -72,18 +20,14 @@ function getTodayIsoLocal(): string {
   return `${y}-${m}-${d}`;
 }
 
-function computeNextStreak(lastActiveDate: string | null | undefined, currentStreak: number): {
-  streak_days: number;
-  last_active_date: string;
-} {
+function computeNextStreak(
+  lastActiveDate: string | null | undefined,
+  currentStreak: number
+): { streak_days: number; last_active_date: string } {
   const today = getTodayIsoLocal();
-  if (!lastActiveDate) {
+  if (!lastActiveDate || lastActiveDate === today) {
     return { streak_days: Math.max(1, currentStreak), last_active_date: today };
   }
-  if (lastActiveDate === today) {
-    return { streak_days: Math.max(1, currentStreak), last_active_date: today };
-  }
-
   const lastMs = Date.parse(`${lastActiveDate}T00:00:00`);
   const todayMs = Date.parse(`${today}T00:00:00`);
   const diffDays = Math.round((todayMs - lastMs) / 86_400_000);
@@ -94,18 +38,141 @@ function computeNextStreak(lastActiveDate: string | null | undefined, currentStr
   };
 }
 
-export async function getOrCreateCoupleStats(coupleCode: string): Promise<CoupleStats> {
-  const code = coupleCode.trim().toUpperCase();
+export async function ensureCoupleContext(
+  initialDisplayName?: string
+): Promise<CoupleContextData> {
+  if (!isSupabaseConfigured) {
+    return {
+      userId: 'preview-user',
+      couple: {
+        id: 'preview-couple',
+        couple_code: 'MYLOVE',
+        level: 1,
+        current_xp: 0,
+        streak_days: 1,
+        last_active_date: getTodayIsoLocal(),
+      },
+      me: {
+        couple_id: 'preview-couple',
+        user_id: 'preview-user',
+        display_name: 'Aku',
+        avatar_url: null,
+      },
+      partner: null,
+    };
+  }
 
-  const { data, error } = await supabase.rpc('join_or_create_couple', {
-    p_couple_code: code,
-  });
+  const { data: userData } = await supabase.auth.getUser();
+  const user = userData.user;
+  if (!user) {
+    throw new Error('Sesi login tidak ditemukan.');
+  }
 
-  if (error) throw error;
-  return data as CoupleStats;
+  const { data: coupleData, error: rpcErr } = await supabase.rpc(
+    'ensure_couple_membership',
+    {
+      p_display_name: initialDisplayName ?? null,
+    }
+  );
+  if (rpcErr) throw rpcErr;
+
+  const couple = coupleData as CoupleStats;
+
+  const { data: memberRows, error: memErr } = await supabase
+    .from('couple_members')
+    .select('*')
+    .eq('couple_id', couple.id);
+
+  if (memErr) throw memErr;
+
+  const members = (memberRows as CoupleMemberProfile[]) ?? [];
+  const fallbackName =
+    (user.user_metadata?.name as string | undefined) ||
+    user.email?.split('@')[0] ||
+    'Saya';
+
+  const me: CoupleMemberProfile = members.find((m) => m.user_id === user.id) ?? {
+    couple_id: couple.id,
+    user_id: user.id,
+    display_name: fallbackName,
+    avatar_url: (user.user_metadata?.avatar_url as string | undefined) ?? null,
+  };
+
+  const partner = members.find((m) => m.user_id !== user.id) ?? null;
+
+  return {
+    userId: user.id,
+    couple,
+    me: {
+      ...me,
+      display_name: me.display_name?.trim() || fallbackName,
+    },
+    partner,
+  };
 }
 
-export async function awardCoupleXp(coupleId: string, gainedXp: number): Promise<CoupleStats | null> {
+export async function fetchCoupleMembersPair(
+  coupleId: string,
+  myUserId: string
+): Promise<{
+  me: CoupleMemberProfile | null;
+  partner: CoupleMemberProfile | null;
+}> {
+  const { data } = await supabase
+    .from('couple_members')
+    .select('*')
+    .eq('couple_id', coupleId);
+  const rows = (data as CoupleMemberProfile[]) ?? [];
+  return {
+    me: rows.find((m) => m.user_id === myUserId) ?? null,
+    partner: rows.find((m) => m.user_id !== myUserId) ?? null,
+  };
+}
+
+export async function updateMyOwnProfile(params: {
+  coupleId: string;
+  userId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+}): Promise<void> {
+  const cleanName = params.displayName.trim();
+  if (!cleanName) {
+    throw new Error('Nama profil tidak boleh kosong.');
+  }
+
+  const patch: { display_name: string; avatar_url?: string | null } = {
+    display_name: cleanName,
+  };
+  if (params.avatarUrl !== undefined) {
+    patch.avatar_url = params.avatarUrl;
+  }
+
+  const { error } = await supabase
+    .from('couple_members')
+    .update(patch)
+    .eq('couple_id', params.coupleId)
+    .eq('user_id', params.userId);
+
+  if (error) throw error;
+
+  // Sinkronkan juga nama/avatar pada baris user_locations jika sudah ada
+  await supabase
+    .from('user_locations')
+    .update(patch)
+    .eq('user_id', params.userId);
+
+  await supabase.auth.updateUser({
+    data: {
+      name: cleanName,
+      ...(params.avatarUrl !== undefined ? { avatar_url: params.avatarUrl } : {}),
+    },
+  });
+}
+
+export async function awardCoupleXp(
+  coupleId: string,
+  gainedXp: number
+): Promise<CoupleStats | null> {
   const { data: current, error } = await supabase
     .from('couple_stats')
     .select('*')
@@ -115,7 +182,11 @@ export async function awardCoupleXp(coupleId: string, gainedXp: number): Promise
   if (error || !current) return null;
 
   const stats = current as CoupleStats;
-  const { level, current_xp } = applyXpAndLevelUp(stats.level, stats.current_xp, gainedXp);
+  const { level, current_xp } = applyXpAndLevelUp(
+    stats.level,
+    stats.current_xp,
+    gainedXp
+  );
   const { streak_days, last_active_date } = computeNextStreak(
     stats.last_active_date,
     stats.streak_days

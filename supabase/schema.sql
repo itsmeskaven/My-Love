@@ -342,3 +342,60 @@ alter table public.messages
 alter publication supabase_realtime add table public.couple_members;
 alter publication supabase_realtime add table public.memories;
 alter publication supabase_realtime add table public.savings_transactions;
+
+-- 12. RPC Auto-Pairing Sistem 2 User (Tanpa couple_code manual)
+create or replace function public.ensure_couple_membership(p_display_name text default null)
+returns public.couple_stats
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := (select auth.uid());
+  v_couple public.couple_stats;
+  v_existing_couple_id uuid;
+  v_clean_name text;
+begin
+  if v_uid is null then
+    raise exception 'Silakan login terlebih dahulu.';
+  end if;
+
+  select cm.couple_id into v_existing_couple_id
+  from public.couple_members cm
+  where cm.user_id = v_uid
+  limit 1;
+
+  if v_existing_couple_id is not null then
+    select * into v_couple from public.couple_stats where id = v_existing_couple_id;
+  else
+    select cs.* into v_couple
+    from public.couple_stats cs
+    where (select count(*) from public.couple_members cm where cm.couple_id = cs.id) < 2
+    order by (select count(*) from public.couple_members cm where cm.couple_id = cs.id) desc, cs.id asc
+    limit 1;
+
+    if not found then
+      insert into public.couple_stats (couple_code, level, current_xp, streak_days, last_active_date)
+      values ('MYLOVE', 1, 0, 1, current_date)
+      on conflict (couple_code) do update set couple_code = excluded.couple_code
+      returning * into v_couple;
+    end if;
+
+    insert into public.couple_members (couple_id, user_id, display_name)
+    values (v_couple.id, v_uid, coalesce(nullif(btrim(p_display_name), ''), 'Sayang'))
+    on conflict (couple_id, user_id) do nothing;
+  end if;
+
+  v_clean_name := nullif(btrim(coalesce(p_display_name, '')), '');
+  if v_clean_name is not null then
+    update public.couple_members
+    set display_name = v_clean_name
+    where couple_id = v_couple.id and user_id = v_uid and (display_name is null or btrim(display_name) = '');
+  end if;
+
+  return v_couple;
+end;
+$$;
+
+revoke execute on function public.ensure_couple_membership(text) from public, anon;
+grant execute on function public.ensure_couple_membership(text) to authenticated;

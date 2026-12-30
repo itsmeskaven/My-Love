@@ -11,7 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { getOrCreateCoupleStats, loadLocalProfile } from '@/lib/coupleSession';
+import { ensureCoupleContext } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
 import { CoupleEvent, CoupleStats, EventCategory } from '@/types/models';
@@ -92,24 +92,23 @@ export default function CalendarScreen() {
     (async () => {
       setLoading(true);
       try {
-        const profile = await loadLocalProfile();
-        const stats = await getOrCreateCoupleStats(profile.coupleCode);
+        const ctx = await ensureCoupleContext();
         if (!active) return;
-        setCouple(stats);
-        await fetchEvents(stats.id);
+        setCouple(ctx.couple);
+        await fetchEvents(ctx.couple.id);
 
         channel = supabase
-          .channel(`calendar-room-${stats.id}`)
+          .channel(`calendar-room-${ctx.couple.id}`)
           .on(
             'postgres_changes',
             {
               event: '*',
               schema: 'public',
               table: 'couple_events',
-              filter: `couple_id=eq.${stats.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             () => {
-              void fetchEvents(stats.id);
+              void fetchEvents(ctx.couple.id);
             }
           )
           .subscribe();

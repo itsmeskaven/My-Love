@@ -16,7 +16,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { getOrCreateCoupleStats, loadLocalProfile } from '@/lib/coupleSession';
+import { ensureCoupleContext } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
 import { CoupleStats, MemoryItem } from '@/types/models';
@@ -48,8 +48,7 @@ function VideoPreviewPlayer({ url }: { url: string }) {
 
 export default function MemoriesTabScreen() {
   const [couple, setCouple] = useState<CoupleStats | null>(null);
-  const [myName, setMyName] = useState('Aku');
-  const [coupleCode, setCoupleCode] = useState('MYLOVE');
+  const [myName, setMyName] = useState('Saya');
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -66,10 +65,12 @@ export default function MemoriesTabScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      loadLocalProfile().then((p) => {
-        setMyName(p.myName);
-        setCoupleCode(p.coupleCode);
-      });
+      ensureCoupleContext()
+        .then((ctx) => {
+          setMyName(ctx.me.display_name || 'Saya');
+          setCouple(ctx.couple);
+        })
+        .catch(() => {});
     }, [])
   );
 
@@ -97,23 +98,24 @@ export default function MemoriesTabScreen() {
     (async () => {
       setLoading(true);
       try {
-        const stats = await getOrCreateCoupleStats(coupleCode);
+        const ctx = await ensureCoupleContext();
         if (!active) return;
-        setCouple(stats);
-        await fetchMemories(stats.id);
+        setMyName(ctx.me.display_name || 'Saya');
+        setCouple(ctx.couple);
+        await fetchMemories(ctx.couple.id);
 
         channel = supabase
-          .channel(`memories-${stats.id}`)
+          .channel(`memories-${ctx.couple.id}`)
           .on(
             'postgres_changes',
             {
               event: '*',
               schema: 'public',
               table: 'memories',
-              filter: `couple_id=eq.${stats.id}`,
+              filter: `couple_id=eq.${ctx.couple.id}`,
             },
             () => {
-              void fetchMemories(stats.id);
+              void fetchMemories(ctx.couple.id);
             }
           )
           .subscribe();
@@ -129,7 +131,7 @@ export default function MemoriesTabScreen() {
       active = false;
       if (channel) supabase.removeChannel(channel);
     };
-  }, [coupleCode, fetchMemories]);
+  }, [fetchMemories]);
 
   const handlePickMedia = async () => {
     if (uploading) return;

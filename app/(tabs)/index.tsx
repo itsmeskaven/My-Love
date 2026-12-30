@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { Image as ExpoImage } from 'expo-image';
 import { Href, Tabs, useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -12,13 +13,12 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
-  getOrCreateCoupleStats,
-  loadLocalProfile,
-  LocalCoupleProfile,
+  ensureCoupleContext,
+  fetchCoupleMembersPair,
 } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { Colors } from '@/theme/colors';
-import { CoupleStats, getTargetXp } from '@/types/models';
+import { CoupleMemberProfile, CoupleStats, getTargetXp } from '@/types/models';
 
 interface MenuCardItem {
   key: string;
@@ -31,8 +31,8 @@ interface MenuCardItem {
 const MENU_ITEMS: MenuCardItem[] = [
   {
     key: 'chat',
-    title: 'Chat',
-    subtitle: 'Obrolan & reaksi cinta',
+    title: 'Chat & Call',
+    subtitle: 'Obrolan, telepon & video call',
     icon: 'chatbubble-ellipses',
     href: '/chat',
   },
@@ -53,7 +53,7 @@ const MENU_ITEMS: MenuCardItem[] = [
   {
     key: 'games',
     title: 'Mini Games',
-    subtitle: 'Main berdua +25 XP',
+    subtitle: 'Ular Tangga & Uno online',
     icon: 'game-controller',
     href: '/games',
   },
@@ -72,9 +72,16 @@ const MENU_ITEMS: MenuCardItem[] = [
     href: '/calendar',
   },
   {
+    key: 'profile',
+    title: 'Profil Saya',
+    subtitle: 'Nama & foto profilmu',
+    icon: 'person-circle',
+    href: '/profile',
+  },
+  {
     key: 'settings',
     title: 'Settings',
-    subtitle: 'Profil & cek update APK',
+    subtitle: 'Check for Update aplikasi',
     icon: 'settings',
     href: '/settings',
   },
@@ -84,64 +91,86 @@ export default function HomeHubScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
 
-  const [profile, setProfile] = useState<LocalCoupleProfile>({
-    coupleCode: 'MYLOVE',
-    myName: 'Aku',
-    partnerName: 'Sayang',
-  });
+  const [myProfile, setMyProfile] = useState<CoupleMemberProfile | null>(null);
+  const [partnerProfile, setPartnerProfile] = useState<CoupleMemberProfile | null>(
+    null
+  );
   const [stats, setStats] = useState<CoupleStats | null>(null);
   const [loadingStats, setLoadingStats] = useState(true);
 
+  const loadContext = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      setLoadingStats(false);
+      return null;
+    }
+    try {
+      const ctx = await ensureCoupleContext();
+      setMyProfile(ctx.me);
+      setPartnerProfile(ctx.partner);
+      setStats(ctx.couple);
+      return ctx;
+    } catch {
+      return null;
+    } finally {
+      setLoadingStats(false);
+    }
+  }, []);
+
   useFocusEffect(
     useCallback(() => {
-      loadLocalProfile().then(setProfile);
-    }, [])
+      void loadContext();
+    }, [loadContext])
   );
 
   useEffect(() => {
-    if (!isSupabaseConfigured) {
-      setLoadingStats(false);
-      return;
-    }
+    if (!isSupabaseConfigured) return;
 
     let active = true;
     let channel: ReturnType<typeof supabase.channel> | null = null;
 
     (async () => {
-      setLoadingStats(true);
-      try {
-        const couple = await getOrCreateCoupleStats(profile.coupleCode);
-        if (!active) return;
-        setStats(couple);
+      const ctx = await loadContext();
+      if (!active || !ctx) return;
 
-        channel = supabase
-          .channel(`home-stats-${couple.id}`)
-          .on(
-            'postgres_changes',
-            {
-              event: 'UPDATE',
-              schema: 'public',
-              table: 'couple_stats',
-              filter: `id=eq.${couple.id}`,
-            },
-            (payload) => {
-              setStats(payload.new as CoupleStats);
-            }
-          )
-          .subscribe();
-      } catch {
-        // Biarkan nilai default jika offline sementara
-      } finally {
-        if (active) setLoadingStats(false);
-      }
+      channel = supabase
+        .channel(`home-hub-${ctx.couple.id}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'couple_stats',
+            filter: `id=eq.${ctx.couple.id}`,
+          },
+          (payload) => {
+            setStats(payload.new as CoupleStats);
+          }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'couple_members',
+            filter: `couple_id=eq.${ctx.couple.id}`,
+          },
+          async () => {
+            const pair = await fetchCoupleMembersPair(ctx.couple.id, ctx.userId);
+            if (pair.me) setMyProfile(pair.me);
+            setPartnerProfile(pair.partner);
+          }
+        )
+        .subscribe();
     })();
 
     return () => {
       active = false;
       if (channel) supabase.removeChannel(channel);
     };
-  }, [profile.coupleCode]);
+  }, [loadContext]);
 
+  const myName = myProfile?.display_name || 'Saya';
+  const partnerName = partnerProfile?.display_name || 'Pasangan';
   const level = stats?.level ?? 1;
   const currentXp = stats?.current_xp ?? 0;
   const targetXp = getTargetXp(level);
@@ -159,21 +188,35 @@ export default function HomeHubScreen() {
         ]}
         showsVerticalScrollIndicator={false}
       >
-        {/* Header Sapaan Hangat */}
+        {/* Header Sapaan Hangat + Avatar Profil */}
         <View style={styles.greetingRow}>
           <View style={styles.greetingCol}>
-            <Text style={styles.greetingTitle}>Hai, Sayang 💕</Text>
+            <Text style={styles.greetingTitle}>Hai, {myName} 💕</Text>
             <Text style={styles.greetingSub}>
-              {profile.myName} & {profile.partnerName} · Ruang {profile.coupleCode}
+              {partnerProfile
+                ? `Terhubung bersama ${partnerName}`
+                : 'Menunggu pasangan login...'}
             </Text>
           </View>
-          <View style={styles.logoBadge}>
-            <Image
-              source={require('../../assets/logo.png')}
-              style={styles.logoImg}
-              resizeMode="contain"
-            />
-          </View>
+
+          <Pressable
+            onPress={() => router.navigate('/profile')}
+            style={styles.logoBadge}
+          >
+            {myProfile?.avatar_url ? (
+              <ExpoImage
+                source={{ uri: myProfile.avatar_url }}
+                contentFit="cover"
+                style={styles.avatarHead}
+              />
+            ) : (
+              <Image
+                source={require('../../assets/logo.png')}
+                style={styles.logoImg}
+                resizeMode="contain"
+              />
+            )}
+          </Pressable>
         </View>
 
         {/* Kartu Ringkasan Level, XP Bar & Streak Pasangan */}
@@ -240,29 +283,16 @@ export default function HomeHubScreen() {
 }
 
 const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-    backgroundColor: Colors.background,
-  },
-  content: {
-    paddingHorizontal: 18,
-    paddingBottom: 32,
-  },
+  screen: { flex: 1, backgroundColor: Colors.background },
+  content: { paddingHorizontal: 18, paddingBottom: 32 },
   greetingRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 16,
   },
-  greetingCol: {
-    flex: 1,
-    marginRight: 12,
-  },
-  greetingTitle: {
-    fontSize: 25,
-    fontWeight: '800',
-    color: Colors.text,
-  },
+  greetingCol: { flex: 1, marginRight: 12 },
+  greetingTitle: { fontSize: 24, fontWeight: '800', color: Colors.text },
   greetingSub: {
     fontSize: 13,
     color: Colors.textMuted,
@@ -278,16 +308,15 @@ const styles = StyleSheet.create({
     borderColor: Colors.border,
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
     shadowColor: Colors.shadow,
     shadowOffset: { width: 0, height: 3 },
     shadowOpacity: 0.16,
     shadowRadius: 8,
     elevation: 2,
   },
-  logoImg: {
-    width: 34,
-    height: 34,
-  },
+  avatarHead: { width: 50, height: 50, borderRadius: 25 },
+  logoImg: { width: 34, height: 34 },
   statsCard: {
     backgroundColor: Colors.surface,
     borderRadius: 22,
@@ -306,24 +335,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  statsLabel: {
-    fontSize: 12,
-    color: Colors.textMuted,
-    fontWeight: '600',
-  },
-  levelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 2,
-  },
-  levelTitle: {
-    fontSize: 22,
-    fontWeight: '800',
-    color: Colors.text,
-  },
-  loaderInline: {
-    marginLeft: 8,
-  },
+  statsLabel: { fontSize: 12, color: Colors.textMuted, fontWeight: '600' },
+  levelRow: { flexDirection: 'row', alignItems: 'center', marginTop: 2 },
+  levelTitle: { fontSize: 22, fontWeight: '800', color: Colors.text },
+  loaderInline: { marginLeft: 8 },
   streakPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -335,11 +350,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 99,
   },
-  streakText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: Colors.primaryDark,
-  },
+  streakText: { fontSize: 12, fontWeight: '700', color: Colors.primaryDark },
   xpBarTrack: {
     height: 9,
     borderRadius: 99,
@@ -358,15 +369,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginTop: 8,
   },
-  xpHint: {
-    fontSize: 11,
-    color: Colors.textMuted,
-  },
-  xpCounter: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: Colors.primaryDark,
-  },
+  xpHint: { fontSize: 11, color: Colors.textMuted },
+  xpCounter: { fontSize: 12, fontWeight: '700', color: Colors.primaryDark },
   sectionTitle: {
     fontSize: 16,
     fontWeight: '700',
@@ -392,10 +396,7 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 2,
   },
-  menuCardPressed: {
-    opacity: 0.88,
-    transform: [{ scale: 0.98 }],
-  },
+  menuCardPressed: { opacity: 0.88, transform: [{ scale: 0.98 }] },
   menuIconWrap: {
     width: 44,
     height: 44,
@@ -407,11 +408,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginBottom: 12,
   },
-  menuTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: Colors.text,
-  },
+  menuTitle: { fontSize: 15, fontWeight: '700', color: Colors.text },
   menuSubtitle: {
     fontSize: 12,
     color: Colors.textMuted,
