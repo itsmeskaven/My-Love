@@ -7,18 +7,33 @@ import { ensureCoupleContext } from '@/lib/coupleSession';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
   calculateHaversineMeters,
-  HOME_GEOFENCE_METERS,
+  HOME_ENTER_RADIUS_METERS,
+  HOME_EXIT_DEBOUNCE_COUNT,
+  HOME_EXIT_RADIUS_METERS,
+  MAX_PLAUSIBLE_SPEED_KMH,
+  MAX_VALID_GPS_ACCURACY_METERS,
   sendLocalNotification,
 } from '@/services/notifications';
 
 export const BACKGROUND_LOCATION_TASK = 'BACKGROUND_LOCATION_TASK';
 const TRACKING_CTX_KEY = 'mylove_location_tracking_ctx_v2';
+const GPS_FILTER_STATE_KEY = 'mylove_gps_filter_state_v1';
 
 interface TrackingContext {
   userId: string;
   coupleId: string;
   displayName: string;
   avatarUrl: string | null;
+}
+
+interface GpsFilterState {
+  lastValidLat: number;
+  lastValidLng: number;
+  lastValidTs: number;
+  outsideHomeStreak: number;
+  pendingFastLat?: number | null;
+  pendingFastLng?: number | null;
+  pendingFastTs?: number | null;
 }
 
 interface BackgroundLocationPayload {
@@ -36,7 +51,26 @@ async function getBatteryPercent(): Promise<number | null> {
   }
 }
 
-async function resolveTrackingContext(forceRefresh = false): Promise<TrackingContext | null> {
+async function loadGpsFilterState(): Promise<GpsFilterState | null> {
+  try {
+    const raw = await AsyncStorage.getItem(GPS_FILTER_STATE_KEY);
+    return raw ? (JSON.parse(raw) as GpsFilterState) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveGpsFilterState(state: GpsFilterState): Promise<void> {
+  try {
+    await AsyncStorage.setItem(GPS_FILTER_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // Abaikan kegagalan tulis cache lokal
+  }
+}
+
+async function resolveTrackingContext(
+  forceRefresh = false
+): Promise<TrackingContext | null> {
   try {
     if (!forceRefresh) {
       const cached = await AsyncStorage.getItem(TRACKING_CTX_KEY);
@@ -59,14 +93,91 @@ async function resolveTrackingContext(forceRefresh = false): Promise<TrackingCon
   }
 }
 
-async function pushLocationToSupabase(
-  coords: { latitude: number; longitude: number },
-  explicitCtx?: TrackingContext
-): Promise<void> {
-  if (!isSupabaseConfigured) return;
+/**
+ * Validasi akurasi GPS (<= 35m), anti-teleport (> 120 km/jam tanpa perpindahan kontinu),
+ * serta Hysteresis & Debounce Geofence Rumah (Masuk <= 45m, Keluar > 75m 2x berturut-turut).
+ */
+async function validateAndPushLocation(
+  locationObj: {
+    latitude: number;
+    longitude: number;
+    accuracy?: number | null;
+    timestamp?: number;
+  },
+  explicitCtx?: TrackingContext,
+  bypassAccuracyForInitialSeed = false
+): Promise<boolean> {
+  if (!isSupabaseConfigured) return false;
+
+  // 1. Filter Akurasi GPS: tolak titik sinyal buruk > 35 meter
+  if (
+    !bypassAccuracyForInitialSeed &&
+    locationObj.accuracy != null &&
+    locationObj.accuracy > MAX_VALID_GPS_ACCURACY_METERS
+  ) {
+    return false;
+  }
+
+  const nowTs = locationObj.timestamp ?? Date.now();
+  const filterState = await loadGpsFilterState();
+
+  // 2. Filter Kecepatan Lompatan Tiba-tiba (> 120 km/jam tanpa perpindahan kontinu)
+  if (filterState && !bypassAccuracyForInitialSeed) {
+    const dtSec = Math.max(1, (nowTs - filterState.lastValidTs) / 1000);
+    if (dtSec < 900) {
+      const jumpMeters = calculateHaversineMeters(
+        filterState.lastValidLat,
+        filterState.lastValidLng,
+        locationObj.latitude,
+        locationObj.longitude
+      );
+      const speedKmh = (jumpMeters / dtSec) * 3.6;
+
+      if (jumpMeters > 70 && speedKmh > MAX_PLAUSIBLE_SPEED_KMH) {
+        // Cek apakah ini perpindahan kendaraan cepat yang kontinu dari titik kandidat sebelumnya
+        const hasPendingFast =
+          filterState.pendingFastLat != null &&
+          filterState.pendingFastLng != null &&
+          filterState.pendingFastTs != null;
+
+        if (!hasPendingFast) {
+          await saveGpsFilterState({
+            ...filterState,
+            pendingFastLat: locationObj.latitude,
+            pendingFastLng: locationObj.longitude,
+            pendingFastTs: nowTs,
+          });
+          return false;
+        }
+
+        const dtFromPending = Math.max(
+          1,
+          (nowTs - (filterState.pendingFastTs ?? nowTs)) / 1000
+        );
+        const distFromPending = calculateHaversineMeters(
+          filterState.pendingFastLat!,
+          filterState.pendingFastLng!,
+          locationObj.latitude,
+          locationObj.longitude
+        );
+        const pendingSpeedKmh = (distFromPending / dtFromPending) * 3.6;
+
+        // Jika dari kandidat cepat pun masih melompat acak > 150 km/jam, abaikan sebagai glitch
+        if (pendingSpeedKmh > 150) {
+          await saveGpsFilterState({
+            ...filterState,
+            pendingFastLat: null,
+            pendingFastLng: null,
+            pendingFastTs: null,
+          });
+          return false;
+        }
+      }
+    }
+  }
 
   const ctx = explicitCtx ?? (await resolveTrackingContext());
-  if (!ctx) return;
+  if (!ctx) return false;
 
   const [batteryLevel, existingRes] = await Promise.all([
     getBatteryPercent(),
@@ -83,29 +194,69 @@ async function pushLocationToSupabase(
     is_at_home?: boolean | null;
   } | null;
 
-  let nextIsAtHome: boolean | null = existing?.is_at_home ?? false;
+  let nextIsAtHome: boolean = existing?.is_at_home ?? false;
+  let nextOutsideStreak = filterState?.outsideHomeStreak ?? 0;
+
+  // 3. Hysteresis Buffer & Debounce Geofence Rumah:
+  //    - Masuk rumah hanya jika <= 45m
+  //    - Keluar rumah hanya jika > 75m selama 2x update berturut-turut
   if (existing?.home_lat != null && existing?.home_lng != null) {
     const distToHome = calculateHaversineMeters(
-      coords.latitude,
-      coords.longitude,
+      locationObj.latitude,
+      locationObj.longitude,
       existing.home_lat,
       existing.home_lng
     );
-    const insideHome = distToHome <= HOME_GEOFENCE_METERS;
 
-    if (
-      typeof existing.is_at_home === 'boolean' &&
-      existing.is_at_home !== insideHome
-    ) {
-      void sendLocalNotification(
-        insideHome ? 'Sampai di Rumah 🏠' : 'Keluar dari Rumah 🚗',
-        insideHome
-          ? 'Kamu berada dalam radius 50m dari lokasi rumah.'
-          : 'Kamu baru saja keluar dari radius 50m lokasi rumah.'
-      );
+    const prevAtHome =
+      typeof existing.is_at_home === 'boolean'
+        ? existing.is_at_home
+        : distToHome <= HOME_ENTER_RADIUS_METERS;
+
+    if (prevAtHome) {
+      if (distToHome > HOME_EXIT_RADIUS_METERS) {
+        nextOutsideStreak += 1;
+        if (nextOutsideStreak >= HOME_EXIT_DEBOUNCE_COUNT) {
+          nextIsAtHome = false;
+          nextOutsideStreak = 0;
+          void sendLocalNotification(
+            'Keluar dari Rumah 🚗',
+            'Kamu telah berpindah lebih dari 75m dari lokasi rumah.'
+          );
+        } else {
+          // Tahan tetap Di Rumah sampai update ke-2 berturut-turut > 75m
+          nextIsAtHome = true;
+        }
+      } else {
+        nextOutsideStreak = 0;
+        nextIsAtHome = true;
+      }
+    } else {
+      nextOutsideStreak = 0;
+      if (distToHome <= HOME_ENTER_RADIUS_METERS) {
+        nextIsAtHome = true;
+        void sendLocalNotification(
+          'Sampai di Rumah 🏠',
+          'Kamu sudah berada di lokasi rumah (≤45m).'
+        );
+      } else {
+        nextIsAtHome = false;
+      }
     }
-    nextIsAtHome = insideHome;
+  } else {
+    nextOutsideStreak = 0;
+    nextIsAtHome = false;
   }
+
+  await saveGpsFilterState({
+    lastValidLat: locationObj.latitude,
+    lastValidLng: locationObj.longitude,
+    lastValidTs: nowTs,
+    outsideHomeStreak: nextOutsideStreak,
+    pendingFastLat: null,
+    pendingFastLng: null,
+    pendingFastTs: null,
+  });
 
   await supabase.from('user_locations').upsert(
     {
@@ -113,8 +264,8 @@ async function pushLocationToSupabase(
       couple_id: ctx.coupleId,
       display_name: ctx.displayName,
       avatar_url: ctx.avatarUrl,
-      latitude: coords.latitude,
-      longitude: coords.longitude,
+      latitude: locationObj.latitude,
+      longitude: locationObj.longitude,
       battery_level: batteryLevel,
       is_sharing: true,
       is_at_home: nextIsAtHome,
@@ -122,6 +273,8 @@ async function pushLocationToSupabase(
     },
     { onConflict: 'user_id' }
   );
+
+  return true;
 }
 
 if (Platform.OS !== 'web' && !TaskManager.isTaskDefined(BACKGROUND_LOCATION_TASK)) {
@@ -129,12 +282,26 @@ if (Platform.OS !== 'web' && !TaskManager.isTaskDefined(BACKGROUND_LOCATION_TASK
     BACKGROUND_LOCATION_TASK,
     async ({ data, error }) => {
       if (error) return;
-      const latest = data?.locations?.[data.locations.length - 1];
-      if (!latest?.coords) return;
+      const locations = data?.locations ?? [];
+      // Pilih sampel dengan akurasi terbaik (<= 35m) dari batch background
+      const best = [...locations]
+        .filter(
+          (l) =>
+            l?.coords &&
+            (l.coords.accuracy == null ||
+              l.coords.accuracy <= MAX_VALID_GPS_ACCURACY_METERS)
+        )
+        .sort(
+          (a, b) => (a.coords.accuracy ?? 99) - (b.coords.accuracy ?? 99)
+        )[0];
 
-      await pushLocationToSupabase({
-        latitude: latest.coords.latitude,
-        longitude: latest.coords.longitude,
+      if (!best?.coords) return;
+
+      await validateAndPushLocation({
+        latitude: best.coords.latitude,
+        longitude: best.coords.longitude,
+        accuracy: best.coords.accuracy,
+        timestamp: best.timestamp,
       });
     }
   );
@@ -149,8 +316,17 @@ export async function isLocationSharingActive(): Promise<boolean> {
   }
 }
 
+export async function getLastValidCachedCoords(): Promise<{
+  latitude: number;
+  longitude: number;
+} | null> {
+  const cached = await loadGpsFilterState();
+  if (!cached) return null;
+  return { latitude: cached.lastValidLat, longitude: cached.lastValidLng };
+}
+
 /**
- * Dipanggil paksa setiap aplikasi dibuka / kembali ke foreground (AppState === 'active')
+ * Foreground Force Sync: menggunakan Location.Accuracy.High agar titik GPS tajam & tidak drift
  */
 export async function fetchAndUpsertLocation(): Promise<void> {
   if (Platform.OS === 'web' || !isSupabaseConfigured) return;
@@ -165,19 +341,21 @@ export async function fetchAndUpsertLocation(): Promise<void> {
     if (!ctx) return;
 
     const pos = await Location.getCurrentPositionAsync({
-      accuracy: Location.Accuracy.Balanced,
+      accuracy: Location.Accuracy.High,
     });
     if (pos?.coords) {
-      await pushLocationToSupabase(
+      await validateAndPushLocation(
         {
           latitude: pos.coords.latitude,
           longitude: pos.coords.longitude,
+          accuracy: pos.coords.accuracy,
+          timestamp: pos.timestamp,
         },
         ctx
       );
     }
   } catch {
-    // Abaikan jika GPS sedang tidak aktif
+    // Abaikan jika GPS sedang tidak tersedia
   }
 }
 
@@ -190,14 +368,15 @@ export async function saveMyHomeLocation(params: {
   const ctx = await resolveTrackingContext(true);
   if (!ctx) throw new Error('Silakan login terlebih dahulu.');
 
-  let curLat = params.currentLat;
-  let curLng = params.currentLng;
+  const cachedValid = await getLastValidCachedCoords();
+  let curLat = params.currentLat ?? cachedValid?.latitude;
+  let curLng = params.currentLng ?? cachedValid?.longitude;
 
   if (curLat == null || curLng == null) {
     const fg = await Location.requestForegroundPermissionsAsync();
     if (fg.granted) {
       const pos = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced,
+        accuracy: Location.Accuracy.High,
       }).catch(() => null);
       if (pos?.coords) {
         curLat = pos.coords.latitude;
@@ -210,8 +389,15 @@ export async function saveMyHomeLocation(params: {
   const finalLng = curLng ?? params.homeLng;
   const isAtHome =
     calculateHaversineMeters(finalLat, finalLng, params.homeLat, params.homeLng) <=
-    HOME_GEOFENCE_METERS;
+    HOME_ENTER_RADIUS_METERS;
   const batteryLevel = await getBatteryPercent();
+
+  await saveGpsFilterState({
+    lastValidLat: finalLat,
+    lastValidLng: finalLng,
+    lastValidTs: Date.now(),
+    outsideHomeStreak: 0,
+  });
 
   const { error } = await supabase.from('user_locations').upsert(
     {
@@ -272,18 +458,41 @@ export async function startSharingLocation(): Promise<void> {
     throw new Error('Silakan login terlebih dahulu sebelum berbagi lokasi.');
   }
 
+  // Ambil titik awal berakurasi tinggi (Location.Accuracy.High) di foreground
   const initialPos = await Location.getCurrentPositionAsync({
-    accuracy: Location.Accuracy.Balanced,
+    accuracy: Location.Accuracy.High,
   }).catch(() => null);
 
   if (initialPos?.coords) {
-    await pushLocationToSupabase(
+    const accepted = await validateAndPushLocation(
       {
         latitude: initialPos.coords.latitude,
         longitude: initialPos.coords.longitude,
+        accuracy: initialPos.coords.accuracy,
+        timestamp: initialPos.timestamp,
       },
       ctx
     );
+    // Jika belum pernah ada koordinat tersimpan sama sekali di DB, seed sekali saja jika akurasi <= 80m
+    if (!accepted && (initialPos.coords.accuracy ?? 999) <= 80) {
+      const existingCheck = await supabase
+        .from('user_locations')
+        .select('user_id')
+        .eq('user_id', ctx.userId)
+        .maybeSingle();
+      if (!existingCheck.data) {
+        await validateAndPushLocation(
+          {
+            latitude: initialPos.coords.latitude,
+            longitude: initialPos.coords.longitude,
+            accuracy: initialPos.coords.accuracy,
+            timestamp: initialPos.timestamp,
+          },
+          ctx,
+          true
+        );
+      }
+    }
   }
 
   const alreadyRunning = await Location.hasStartedLocationUpdatesAsync(
@@ -293,7 +502,7 @@ export async function startSharingLocation(): Promise<void> {
     await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK);
   }
 
-  // Update tiap 5 menit (300000 ms) atau berpindah > 10 meter
+  // Background menggunakan Location.Accuracy.Balanced agar hemat baterai + difilter <= 35m
   await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
     accuracy: Location.Accuracy.Balanced,
     timeInterval: 300_000,

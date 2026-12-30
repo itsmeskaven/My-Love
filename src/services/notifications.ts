@@ -2,6 +2,11 @@ import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 
 export const HOME_GEOFENCE_METERS = 50;
+export const HOME_ENTER_RADIUS_METERS = 45;
+export const HOME_EXIT_RADIUS_METERS = 75;
+export const HOME_EXIT_DEBOUNCE_COUNT = 2;
+export const MAX_VALID_GPS_ACCURACY_METERS = 35;
+export const MAX_PLAUSIBLE_SPEED_KMH = 120;
 const CHANNEL_ID = 'mylove-default';
 
 let chatScreenFocused = false;

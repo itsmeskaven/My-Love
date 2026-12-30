@@ -17,7 +17,9 @@ import {
 import { fetchAndUpsertLocation } from '@/services/locationTracker';
 import {
   calculateHaversineMeters,
-  HOME_GEOFENCE_METERS,
+  HOME_ENTER_RADIUS_METERS,
+  HOME_EXIT_DEBOUNCE_COUNT,
+  HOME_EXIT_RADIUS_METERS,
   initNotifications,
   isChatScreenFocused,
   sendLocalNotification,
@@ -29,6 +31,7 @@ interface PartnerLocSnapshot {
   homeLat: number | null;
   homeLng: number | null;
   isAtHome: boolean | null;
+  outsideStreak: number;
 }
 
 export default function RootLayout() {
@@ -109,13 +112,14 @@ export default function RootLayout() {
                   loc.longitude,
                   loc.home_lat!,
                   loc.home_lng!
-                ) <= HOME_GEOFENCE_METERS
+                ) <= HOME_ENTER_RADIUS_METERS
               : null;
 
             partnerSnapshots.current[loc.user_id] = {
               homeLat: loc.home_lat ?? null,
               homeLng: loc.home_lng ?? null,
               isAtHome: atHome,
+              outsideStreak: 0,
             };
           }
         }
@@ -170,21 +174,48 @@ export default function RootLayout() {
               const nextHomeLng = loc.home_lng ?? null;
               const hasHome = nextHomeLat != null && nextHomeLng != null;
 
-              const nextIsAtHome = hasHome
-                ? typeof loc.is_at_home === 'boolean'
-                  ? loc.is_at_home
-                  : calculateHaversineMeters(
-                      loc.latitude,
-                      loc.longitude,
-                      nextHomeLat,
-                      nextHomeLng
-                    ) <= HOME_GEOFENCE_METERS
-                : null;
+              let nextOutsideStreak = prev?.outsideStreak ?? 0;
+              let nextIsAtHome: boolean | null = null;
+
+              if (hasHome) {
+                if (typeof loc.is_at_home === 'boolean') {
+                  // Nilai is_at_home dari pengirim sudah melewati filter <=35m & hysteresis 45m/75m x2
+                  nextIsAtHome = loc.is_at_home;
+                  nextOutsideStreak = 0;
+                } else {
+                  const dist = calculateHaversineMeters(
+                    loc.latitude,
+                    loc.longitude,
+                    nextHomeLat,
+                    nextHomeLng
+                  );
+                  const wasHome =
+                    prev?.isAtHome ?? dist <= HOME_ENTER_RADIUS_METERS;
+                  if (wasHome) {
+                    if (dist > HOME_EXIT_RADIUS_METERS) {
+                      nextOutsideStreak += 1;
+                      if (nextOutsideStreak >= HOME_EXIT_DEBOUNCE_COUNT) {
+                        nextIsAtHome = false;
+                        nextOutsideStreak = 0;
+                      } else {
+                        nextIsAtHome = true;
+                      }
+                    } else {
+                      nextOutsideStreak = 0;
+                      nextIsAtHome = true;
+                    }
+                  } else {
+                    nextOutsideStreak = 0;
+                    nextIsAtHome = dist <= HOME_ENTER_RADIUS_METERS;
+                  }
+                }
+              }
 
               partnerSnapshots.current[loc.user_id] = {
                 homeLat: nextHomeLat,
                 homeLng: nextHomeLng,
                 isAtHome: nextIsAtHome,
+                outsideStreak: nextOutsideStreak,
               };
 
               if (!prev) return;
@@ -299,6 +330,13 @@ export default function RootLayout() {
                 headerShown: true,
                 title: 'Kalender Pasangan',
                 headerBackTitle: 'Home',
+              }}
+            />
+            <Stack.Screen
+              name="garden"
+              options={{
+                headerShown: false,
+                animation: 'fade',
               }}
             />
           </Stack>

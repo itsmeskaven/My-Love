@@ -29,6 +29,7 @@ import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
   clearMyHomeLocation,
   fetchAndUpsertLocation,
+  getLastValidCachedCoords,
   isLocationSharingActive,
   saveMyHomeLocation,
   startSharingLocation,
@@ -36,7 +37,8 @@ import {
 } from '@/services/locationTracker';
 import {
   calculateHaversineMeters,
-  HOME_GEOFENCE_METERS,
+  HOME_ENTER_RADIUS_METERS,
+  MAX_VALID_GPS_ACCURACY_METERS,
 } from '@/services/notifications';
 import { Colors } from '@/theme/colors';
 import {
@@ -564,16 +566,31 @@ export default function LocationTabScreen() {
       let lat = myLocation?.latitude;
       let lng = myLocation?.longitude;
 
-      if (lat == null || lng == null) {
-        const perm = await Location.requestForegroundPermissionsAsync();
-        if (!perm.granted) {
-          throw new Error('Izinkan akses lokasi untuk mengambil titik GPS rumah.');
-        }
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (perm.granted) {
         const pos = await Location.getCurrentPositionAsync({
           accuracy: Location.Accuracy.High,
-        });
-        lat = pos.coords.latitude;
-        lng = pos.coords.longitude;
+        }).catch(() => null);
+        if (
+          pos?.coords &&
+          (pos.coords.accuracy == null ||
+            pos.coords.accuracy <= MAX_VALID_GPS_ACCURACY_METERS)
+        ) {
+          lat = pos.coords.latitude;
+          lng = pos.coords.longitude;
+        }
+      }
+
+      if (lat == null || lng == null) {
+        const cached = await getLastValidCachedCoords();
+        lat = cached?.latitude;
+        lng = cached?.longitude;
+      }
+
+      if (lat == null || lng == null) {
+        throw new Error(
+          'Sinyal GPS belum cukup akurat (>35m). Coba di dekat jendela/luar ruangan atau ketuk ikon Pin untuk pilih titik rumah di peta.'
+        );
       }
 
       await saveMyHomeLocation({
@@ -691,7 +708,10 @@ export default function LocationTabScreen() {
   };
 
   const partnerAtHome =
-    partnerHomeDistance != null && partnerHomeDistance <= HOME_GEOFENCE_METERS;
+    typeof partnerLocation?.is_at_home === 'boolean'
+      ? partnerLocation.is_at_home
+      : partnerHomeDistance != null &&
+        partnerHomeDistance <= HOME_ENTER_RADIUS_METERS;
 
   return (
     <View style={styles.screen}>

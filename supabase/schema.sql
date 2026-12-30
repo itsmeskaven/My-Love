@@ -399,3 +399,65 @@ $$;
 
 revoke execute on function public.ensure_couple_membership(text) from public, anon;
 grant execute on function public.ensure_couple_membership(text) to authenticated;
+
+-- 13. Kebun Boba & Dekorasi Rumah Bersama
+create table if not exists public.garden_state (
+  couple_id uuid primary key references public.couple_stats(id) on delete cascade,
+  garden_level int not null default 1,
+  garden_xp int not null default 0,
+  coins int not null default 120,
+  harvest_counts jsonb not null default '{}'::jsonb,
+  boba_outfits jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.garden_plots (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  plot_index int not null,
+  seed_id text,
+  planted_at timestamptz,
+  ready_at timestamptz,
+  last_watered_at timestamptz,
+  planted_by text,
+  updated_at timestamptz not null default now(),
+  unique (couple_id, plot_index)
+);
+
+create table if not exists public.garden_inventory (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  item_type text not null check (item_type in ('CROP', 'OUTFIT', 'FURNITURE')),
+  item_id text not null,
+  quantity int not null default 1,
+  unique (couple_id, item_type, item_id)
+);
+
+create table if not exists public.garden_house_items (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  furniture_id text not null,
+  slot_index int not null,
+  placed_by text,
+  updated_at timestamptz not null default now(),
+  unique (couple_id, slot_index)
+);
+
+alter table public.garden_state enable row level security;
+alter table public.garden_plots enable row level security;
+alter table public.garden_inventory enable row level security;
+alter table public.garden_house_items enable row level security;
+
+grant select, insert, update, delete
+  on public.garden_state, public.garden_plots, public.garden_inventory, public.garden_house_items
+  to authenticated;
+
+create policy "Couple access garden_state" on public.garden_state for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+create policy "Couple access garden_plots" on public.garden_plots for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+create policy "Couple access garden_inventory" on public.garden_inventory for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+create policy "Couple access garden_house_items" on public.garden_house_items for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+
+alter publication supabase_realtime add table public.garden_state;
+alter publication supabase_realtime add table public.garden_plots;
+alter publication supabase_realtime add table public.garden_inventory;
+alter publication supabase_realtime add table public.garden_house_items;

@@ -58,6 +58,13 @@ const MENU_ITEMS: MenuCardItem[] = [
     href: '/games',
   },
   {
+    key: 'garden',
+    title: 'Kebun Boba',
+    subtitle: 'Berkebun, Boba & rumah kita',
+    icon: 'leaf',
+    href: '/garden',
+  },
+  {
     key: 'savings',
     title: 'Tabungan',
     subtitle: 'Target impian bersama',
