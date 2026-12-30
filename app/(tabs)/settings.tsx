@@ -6,6 +6,7 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,7 +21,6 @@ import {
   getAutoUpdateEnabled,
   getCurrentAppVersion,
   GITHUB_REPO,
-  installApkUpdate,
   setAutoUpdateEnabled,
   UpdateCheckStatus,
 } from '@/lib/appUpdater';
@@ -35,6 +35,7 @@ export default function SettingsTabScreen() {
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckStatus | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
 
   const [myName, setMyName] = useState('');
@@ -60,6 +61,7 @@ export default function SettingsTabScreen() {
 
   const handleCheckUpdate = async () => {
     setChecking(true);
+    setUpdateError(null);
     try {
       const res = await checkAppUpdate();
       setUpdateResult(res);
@@ -68,6 +70,8 @@ export default function SettingsTabScreen() {
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal memeriksa pembaruan.';
+      setUpdateResult(null);
+      setUpdateError(msg);
       Alert.alert('Gagal Cek Update', msg);
     } finally {
       setChecking(false);
@@ -81,10 +85,10 @@ export default function SettingsTabScreen() {
       if (updateResult.kind === 'ota_available') {
         await applyOtaUpdate();
       } else if (updateResult.kind === 'apk_available') {
-        await installApkUpdate(updateResult.downloadUrl);
+        await Linking.openURL(updateResult.downloadUrl);
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal memasang pembaruan.';
+      const msg = err instanceof Error ? err.message : 'Gagal membuka link unduhan APK.';
       Alert.alert('Gagal Update', msg);
     } finally {
       setApplying(false);
@@ -165,6 +169,13 @@ export default function SettingsTabScreen() {
           </Text>
         )}
 
+        {updateError && (
+          <View style={styles.errorBox}>
+            <Ionicons name="warning" size={18} color={Colors.error} />
+            <Text style={styles.errorBoxText}>{updateError}</Text>
+          </View>
+        )}
+
         {updateResult?.kind === 'up_to_date' && (
           <View style={styles.upToDateBox}>
             <Ionicons name="checkmark-circle" size={18} color="#16A34A" />
@@ -188,7 +199,7 @@ export default function SettingsTabScreen() {
               {applying ? (
                 <ActivityIndicator size="small" color={Colors.white} />
               ) : (
-                <Text style={styles.installBtnText}>Terapkan & Muat Ulang Sekarang</Text>
+                <Text style={styles.installBtnText}>Download & Update Sekarang</Text>
               )}
             </Pressable>
           </View>
@@ -197,26 +208,24 @@ export default function SettingsTabScreen() {
         {updateResult?.kind === 'apk_available' && (
           <View style={styles.updateBox}>
             <Text style={styles.updateTitle}>
-              Versi Baru v{updateResult.latestVersion} Tersedia!
+              Versi Baru v{updateResult.latestVersion} Tersedia! (Saat ini: v{updateResult.currentVersion})
             </Text>
             <Text style={styles.updateDesc}>
-              Unduh & timpa langsung di atas aplikasi saat ini tanpa perlu hapus/uninstall
-              (data & sesi login tetap aman).
+              Unduh & install langsung di atas aplikasi saat ini tanpa perlu hapus/uninstall.
             </Text>
             {updateResult.releaseNotes ? (
-              <Text style={styles.releaseNotes} numberOfLines={4}>
-                {updateResult.releaseNotes}
-              </Text>
+              <View style={styles.changelogWrap}>
+                <Text style={styles.changelogTitle}>Catatan Rilis (Changelog):</Text>
+                <Text style={styles.releaseNotes}>{updateResult.releaseNotes}</Text>
+              </View>
             ) : null}
             <Pressable
-              onPress={handleInstallUpdate}
+              onPress={() => void Linking.openURL(updateResult.downloadUrl)}
               disabled={applying}
               style={styles.installBtn}
             >
               <Ionicons name="download" size={18} color={Colors.white} />
-              <Text style={styles.installBtnText}>
-                Unduh & Update ke v{updateResult.latestVersion}
-              </Text>
+              <Text style={styles.installBtnText}>Download & Update Sekarang</Text>
             </Pressable>
           </View>
         )}
@@ -329,6 +338,18 @@ const styles = StyleSheet.create({
     color: Colors.textMuted,
     textAlign: 'center',
   },
+  errorBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    marginTop: 12,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    padding: 12,
+    borderRadius: 12,
+  },
+  errorBoxText: { flex: 1, fontSize: 12, color: Colors.error, fontWeight: '600', lineHeight: 17 },
   upToDateBox: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -349,13 +370,19 @@ const styles = StyleSheet.create({
   },
   updateTitle: { fontSize: 15, fontWeight: '700', color: Colors.primaryDark },
   updateDesc: { fontSize: 12, color: Colors.textMuted, marginTop: 4, lineHeight: 18 },
+  changelogWrap: {
+    marginTop: 10,
+    backgroundColor: Colors.surface,
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: Colors.border,
+  },
+  changelogTitle: { fontSize: 11, fontWeight: '700', color: Colors.textMuted, marginBottom: 4 },
   releaseNotes: {
-    marginTop: 8,
     fontSize: 12,
     color: Colors.text,
-    backgroundColor: Colors.surface,
-    padding: 8,
-    borderRadius: 8,
+    lineHeight: 17,
   },
   installBtn: {
     marginTop: 12,

@@ -248,3 +248,71 @@ using ((select auth.uid()) = user_id)
 with check ((select auth.uid()) = user_id and public.is_couple_member(couple_id));
 
 alter publication supabase_realtime add table public.user_locations;
+
+-- 8. Tabel Tabungan Pasangan (Shared Savings)
+create table if not exists public.savings_goals (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  title text not null,
+  target_amount numeric default 0,
+  current_amount numeric default 0,
+  created_at timestamptz default now()
+);
+
+create table if not exists public.savings_transactions (
+  id uuid primary key default gen_random_uuid(),
+  goal_id uuid references public.savings_goals(id) on delete cascade not null,
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  amount numeric not null,
+  note text,
+  added_by text not null,
+  created_at timestamptz default now()
+);
+
+-- 9. Tabel Kalender / Jadwal Pasangan
+create table if not exists public.couple_events (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  title text not null,
+  event_date date not null,
+  event_time text,
+  category text default 'DATE',
+  note text,
+  created_at timestamptz default now()
+);
+
+-- 10. Tabel Room Game Online Real-time (Ular Tangga & Uno)
+create table if not exists public.game_rooms (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid references public.couple_stats(id) on delete cascade not null,
+  game_type text not null,
+  status text default 'WAITING',
+  turn_user_id uuid,
+  state jsonb default '{}'::jsonb,
+  winner_name text,
+  updated_at timestamptz default now()
+);
+
+create index if not exists idx_savings_goals_couple_id on public.savings_goals (couple_id, created_at desc);
+create index if not exists idx_savings_tx_goal_id on public.savings_transactions (goal_id, created_at desc);
+create index if not exists idx_savings_tx_couple_id on public.savings_transactions (couple_id);
+create index if not exists idx_couple_events_couple_date on public.couple_events (couple_id, event_date);
+create index if not exists idx_game_rooms_couple_type on public.game_rooms (couple_id, game_type, updated_at desc);
+
+alter table public.savings_goals enable row level security;
+alter table public.savings_transactions enable row level security;
+alter table public.couple_events enable row level security;
+alter table public.game_rooms enable row level security;
+
+grant select, insert, update, delete
+  on public.savings_goals, public.savings_transactions, public.couple_events, public.game_rooms
+  to authenticated;
+
+create policy "Couple access savings_goals" on public.savings_goals for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+create policy "Couple access savings_tx" on public.savings_transactions for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+create policy "Couple access events" on public.couple_events for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+create policy "Couple access game_rooms" on public.game_rooms for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+
+alter publication supabase_realtime add table public.game_rooms;
+alter publication supabase_realtime add table public.savings_goals;
+alter publication supabase_realtime add table public.couple_events;

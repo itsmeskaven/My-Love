@@ -40,6 +40,52 @@ export interface UserLocation {
   updated_at: string;
 }
 
+export interface SavingsGoal {
+  id: string;
+  couple_id: string;
+  title: string;
+  target_amount: number;
+  current_amount: number;
+  created_at: string;
+}
+
+export interface SavingsTransaction {
+  id: string;
+  goal_id: string;
+  couple_id: string;
+  amount: number;
+  note: string | null;
+  added_by: string;
+  created_at: string;
+}
+
+export type EventCategory = 'DATE' | 'ANNIVERSARY' | 'REMINDER' | 'OTHER';
+
+export interface CoupleEvent {
+  id: string;
+  couple_id: string;
+  title: string;
+  event_date: string;
+  event_time: string | null;
+  category: EventCategory;
+  note: string | null;
+  created_at: string;
+}
+
+export type OnlineGameType = 'SNAKES_LADDERS' | 'UNO';
+export type GameRoomStatus = 'WAITING' | 'PLAYING' | 'FINISHED';
+
+export interface GameRoom<TState = Record<string, unknown>> {
+  id: string;
+  couple_id: string;
+  game_type: OnlineGameType;
+  status: GameRoomStatus;
+  turn_user_id: string | null;
+  state: TState;
+  winner_name: string | null;
+  updated_at: string;
+}
+
 export const XP_REWARDS = {
   TEXT_CHAT: 5,
   INTERACTIVE: 15,
