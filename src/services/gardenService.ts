@@ -1,16 +1,10 @@
 import { supabase } from '@/lib/supabase';
 
-export type OutfitSlot = 'hat' | 'scarf' | 'glasses' | 'shirt' | 'accessory';
-export type GardenItemType = 'CROP' | 'PRODUCT' | 'MATERIAL' | 'OUTFIT' | 'FURNITURE';
-export type MachineId = 'bakery' | 'feed_mill' | 'dairy' | 'sugar_mill';
-
-export interface BobaOutfit {
-  hat?: string | null;
-  scarf?: string | null;
-  glasses?: string | null;
-  shirt?: string | null;
-  accessory?: string | null;
-}
+export type GardenItemType = 'CROP' | 'PRODUCT' | 'OUTFIT';
+export type MachineId = 'feed_mill' | 'dairy' | 'sugar_mill' | 'bakery';
+export type AnimalType = 'CHICKEN' | 'COW';
+export type AnimalStage = 'BABY' | 'ADULT';
+export type UpgradeableBuildingType = 'HOUSE' | 'BARN' | 'SILO';
 
 export interface RoadsideSlotItem {
   slotIndex: number;
@@ -28,10 +22,13 @@ export interface GardenStateRow {
   garden_level: number;
   garden_xp: number;
   coins: number;
+  house_level: number;
+  barn_level: number;
+  silo_level: number;
   silo_capacity: number;
   barn_capacity: number;
+  boba_outfit: string;
   harvest_counts: Record<string, number>;
-  boba_outfits: Record<string, BobaOutfit>;
   roadside_slots: RoadsideSlotItem[];
   updated_at: string;
 }
@@ -43,7 +40,7 @@ export interface GardenPlotRow {
   seed_id: string | null;
   planted_at: string | null;
   ready_at: string | null;
-  last_watered_at: string | null;
+  last_watered_at?: string | null;
   planted_by: string | null;
   updated_at: string;
 }
@@ -51,24 +48,16 @@ export interface GardenPlotRow {
 export interface GardenInventoryRow {
   id: string;
   couple_id: string;
-  item_type: GardenItemType;
+  item_type: GardenItemType | 'MATERIAL' | 'FURNITURE';
   item_id: string;
   quantity: number;
   updated_at?: string;
 }
 
-export interface GardenHouseItemRow {
-  id: string;
-  couple_id: string;
-  furniture_id: string;
-  slot_index: number;
-  placed_by: string | null;
-  updated_at: string;
-}
-
 export interface MachineQueueJob {
   jobId: string;
   recipeId: string;
+  outputQty: number;
   startedAt: string;
   readyAt: string;
 }
@@ -77,6 +66,7 @@ export interface MachineCompletedItem {
   jobId: string;
   recipeId: string;
   productId: string;
+  outputQty: number;
   finishedAt: string;
 }
 
@@ -87,6 +77,17 @@ export interface GardenMachineRow {
   queue_slots: number;
   queue: MachineQueueJob[];
   completed: MachineCompletedItem[];
+  updated_at: string;
+}
+
+export interface GardenAnimalRow {
+  id: string;
+  couple_id: string;
+  animal_type: AnimalType;
+  slot_index: number;
+  stage: AnimalStage;
+  feed_count: number;
+  ready_at: string | null;
   updated_at: string;
 }
 
@@ -113,7 +114,6 @@ export interface SeedConfig {
   id: string;
   name: string;
   emoji: string;
-  sproutEmoji: string;
   unlockLevel: number;
   growSeconds: number;
   seedCost: number;
@@ -127,6 +127,7 @@ export interface SeedConfig {
 export interface MachineConfig {
   id: MachineId;
   name: string;
+  shortName: string;
   emoji: string;
   unlockLevel: number;
   description: string;
@@ -139,6 +140,14 @@ export interface RecipeIngredient {
   quantity: number;
 }
 
+export interface ProductItemMeta {
+  id: string;
+  name: string;
+  emoji: string;
+  sellPrice: number;
+  xpReward: number;
+}
+
 export interface ProductRecipeConfig {
   id: string;
   machineId: MachineId;
@@ -146,50 +155,103 @@ export interface ProductRecipeConfig {
   emoji: string;
   unlockLevel: number;
   craftSeconds: number;
+  outputQty: number;
   durationLabel: string;
   sellPrice: number;
   xpReward: number;
   ingredients: RecipeIngredient[];
 }
 
-export interface UpgradeMaterialConfig {
+export interface BobaOutfitCatalogItem {
   id: string;
   name: string;
-  emoji: string;
-  target: 'SILO' | 'BARN' | 'BOTH';
-}
-
-export interface BobaOutfitItem {
-  id: string;
-  name: string;
-  emoji: string;
-  slot: OutfitSlot;
+  subtitle: string;
   price: number;
+  badgeEmoji: string;
+  handAccessoryEmoji?: string;
 }
 
-export interface FurnitureCatalogItem {
-  id: string;
-  name: string;
-  emoji: string;
-  category: string;
-  price: number;
+export interface BuildingLevelTier {
+  level: number;
+  title: string;
+  upgradeCost: number;
+  capacity: number; // untuk Barn/Silo: kapasitas dasar; untuk House: bonus kapasitas ke Barn & Silo
+  orderBonusPct?: number;
 }
 
-export const WATER_COOLDOWN_MS = 15 * 60 * 1000; // 15 menit cooldown siram per plot
-export const WATER_TIME_CUT_RATIO = 0.25; // potong 25% sisa waktu tumbuh
 export const MAX_GARDEN_PLOTS = 16; // Grid isometrik 4x4
 export const BASE_UNLOCKED_PLOTS = 6;
-export const HARVESTS_PER_NEW_PLOT = 12;
+export const HARVESTS_PER_NEW_PLOT = 10;
 export const ORDER_SLOT_COUNT = 4;
-export const ORDER_TRASH_COOLDOWN_MS = 3 * 60 * 1000; // 3 menit refresh pesanan baru
+export const ORDER_TRASH_COOLDOWN_MS = 2 * 60 * 1000;
 export const ROADSIDE_MAX_SLOTS = 6;
 
+export const MAX_CHICKENS = 4;
+export const MAX_COWS = 4;
+export const FEEDS_TO_GROW_ADULT = 3;
+
+export const ANIMAL_CONFIG: Record<
+  AnimalType,
+  {
+    type: AnimalType;
+    penTitle: string;
+    babyName: string;
+    adultName: string;
+    feedProductId: string;
+    feedName: string;
+    outputProductId: 'egg' | 'milk';
+    outputName: string;
+    outputEmoji: string;
+    outputQty: number;
+    buyPrices: number[];
+    babyDigestSeconds: number;
+    adultProduceSeconds: number;
+    collectXp: number;
+    maxSlots: number;
+  }
+> = {
+  CHICKEN: {
+    type: 'CHICKEN',
+    penTitle: 'Kandang Ayam (Chicken Coop)',
+    babyName: 'Anak Ayam',
+    adultName: 'Ayam Petelur',
+    feedProductId: 'chicken_feed',
+    feedName: 'Chicken Feed',
+    outputProductId: 'egg',
+    outputName: 'Telur Segar',
+    outputEmoji: '🥚',
+    outputQty: 2,
+    buyPrices: [45, 75, 115, 165],
+    babyDigestSeconds: 25,
+    adultProduceSeconds: 3 * 60,
+    collectXp: 18,
+    maxSlots: MAX_CHICKENS,
+  },
+  COW: {
+    type: 'COW',
+    penTitle: 'Kandang Sapi (Cow Pasture)',
+    babyName: 'Anak Sapi',
+    adultName: 'Sapi Perah',
+    feedProductId: 'cow_feed',
+    feedName: 'Cow Feed',
+    outputProductId: 'milk',
+    outputName: 'Susu Segar',
+    outputEmoji: '🥛',
+    outputQty: 2,
+    buyPrices: [95, 150, 220, 310],
+    babyDigestSeconds: 35,
+    adultProduceSeconds: 5 * 60,
+    collectXp: 30,
+    maxSlots: MAX_COWS,
+  },
+};
+
+// === 6 TANAMAN FUNGSIONAL HAY DAY ===
 export const SEEDS_CATALOG: SeedConfig[] = [
   {
     id: 'wheat',
     name: 'Gandum',
     emoji: '🌾',
-    sproutEmoji: '🌱',
     unlockLevel: 1,
     growSeconds: 2 * 60,
     seedCost: 2,
@@ -203,7 +265,6 @@ export const SEEDS_CATALOG: SeedConfig[] = [
     id: 'corn',
     name: 'Jagung',
     emoji: '🌽',
-    sproutEmoji: '🌱',
     unlockLevel: 1,
     growSeconds: 5 * 60,
     seedCost: 4,
@@ -217,7 +278,6 @@ export const SEEDS_CATALOG: SeedConfig[] = [
     id: 'carrot',
     name: 'Wortel',
     emoji: '🥕',
-    sproutEmoji: '🌿',
     unlockLevel: 1,
     growSeconds: 10 * 60,
     seedCost: 7,
@@ -231,71 +291,40 @@ export const SEEDS_CATALOG: SeedConfig[] = [
     id: 'soybean',
     name: 'Kedelai',
     emoji: '🫘',
-    sproutEmoji: '🌿',
-    unlockLevel: 2,
-    growSeconds: 20 * 60,
-    seedCost: 12,
+    unlockLevel: 1,
+    growSeconds: 15 * 60,
+    seedCost: 10,
     harvestYield: 2,
-    sellPrice: 42,
-    xpReward: 38,
-    durationLabel: '20m',
-    accentColor: '#8FB349',
-  },
-  {
-    id: 'strawberry',
-    name: 'Stroberi',
-    emoji: '🍓',
-    sproutEmoji: '🌿',
-    unlockLevel: 2,
-    growSeconds: 45 * 60,
-    seedCost: 24,
-    harvestYield: 2,
-    sellPrice: 86,
-    xpReward: 74,
-    durationLabel: '45m',
-    accentColor: '#E34B5F',
+    sellPrice: 36,
+    xpReward: 32,
+    durationLabel: '15m',
+    accentColor: '#76B041',
   },
   {
     id: 'sugarcane',
     name: 'Tebu',
     emoji: '🎋',
-    sproutEmoji: '🌱',
+    unlockLevel: 2,
+    growSeconds: 30 * 60,
+    seedCost: 18,
+    harvestYield: 2,
+    sellPrice: 64,
+    xpReward: 56,
+    durationLabel: '30m',
+    accentColor: '#5EB35B',
+  },
+  {
+    id: 'strawberry',
+    name: 'Stroberi',
+    emoji: '🍓',
     unlockLevel: 3,
-    growSeconds: 60 * 60,
-    seedCost: 34,
+    growSeconds: 45 * 60,
+    seedCost: 26,
     harvestYield: 2,
-    sellPrice: 120,
-    xpReward: 105,
-    durationLabel: '1j',
-    accentColor: '#6EB86B',
-  },
-  {
-    id: 'rose',
-    name: 'Mawar Kebun',
-    emoji: '🌹',
-    sproutEmoji: '🌱',
-    unlockLevel: 4,
-    growSeconds: 2 * 3600,
-    seedCost: 65,
-    harvestYield: 2,
-    sellPrice: 230,
-    xpReward: 190,
-    durationLabel: '2j',
-    accentColor: '#E15B78',
-  },
-  {
-    id: 'cacao',
-    name: 'Kakao Manis',
-    emoji: '🍫',
-    sproutEmoji: '🌳',
-    unlockLevel: 5,
-    growSeconds: 4 * 3600,
-    seedCost: 115,
-    harvestYield: 2,
-    sellPrice: 410,
-    xpReward: 340,
-    durationLabel: '4j',
-    accentColor: '#8A563C',
+    sellPrice: 92,
+    xpReward: 80,
+    durationLabel: '45m',
+    accentColor: '#E34B5F',
   },
 ];
 
@@ -303,98 +332,83 @@ const LEGACY_SEED_ALIASES: Record<string, string> = {
   daisy: 'wheat',
   tulip: 'corn',
   watermelon: 'sugarcane',
-  gold_orchid: 'rose',
-  sakura_tree: 'cacao',
+  gold_orchid: 'strawberry',
+  rose: 'strawberry',
+  sakura_tree: 'strawberry',
+  cacao: 'strawberry',
 };
 
-export const MACHINES_CATALOG: MachineConfig[] = [
-  {
-    id: 'bakery',
-    name: 'Bakery (Toko Roti)',
-    emoji: '🥖',
-    unlockLevel: 1,
-    description: 'Panggang roti gandum, roti jagung, & muffin stroberi hangat.',
-    accentColor: '#D97745',
+// === PRODUK TERNAK (DISIMPAN DI BARN) ===
+export const ANIMAL_PRODUCTS_META: Record<'egg' | 'milk', ProductItemMeta> = {
+  egg: {
+    id: 'egg',
+    name: 'Telur Segar',
+    emoji: '🥚',
+    sellPrice: 28,
+    xpReward: 18,
   },
+  milk: {
+    id: 'milk',
+    name: 'Susu Segar',
+    emoji: '🥛',
+    sellPrice: 46,
+    xpReward: 30,
+  },
+};
+
+// === MESIN PRODUKSI LENGKAP ===
+export const MACHINES_CATALOG: MachineConfig[] = [
   {
     id: 'feed_mill',
     name: 'Feed Mill (Pabrik Pakan)',
+    shortName: 'Feed Mill',
     emoji: '🌾',
     unlockLevel: 1,
-    description: 'Olah hasil panen menjadi pakan ternak berkualitas.',
-    accentColor: '#C59B38',
+    description: 'Giling Gandum, Jagung, & Kedelai menjadi pakan Ayam dan Sapi.',
+    accentColor: '#C59238',
   },
   {
     id: 'dairy',
     name: 'Dairy (Olahan Susu)',
-    emoji: '🥛',
-    unlockLevel: 2,
-    description: 'Hasilkan krim segar & mentega lembut untuk pesanan spesial.',
+    shortName: 'Dairy',
+    emoji: '🧀',
+    unlockLevel: 1,
+    description: 'Olah Susu Segar dari Kandang Sapi menjadi Krim, Mentega, & Keju.',
     accentColor: '#4F95C9',
   },
   {
     id: 'sugar_mill',
     name: 'Sugar Mill (Pabrik Gula)',
+    shortName: 'Sugar Mill',
     emoji: '🍯',
-    unlockLevel: 3,
-    description: 'Peras tebu manis menjadi gula merah & sirup kental.',
+    unlockLevel: 2,
+    description: 'Peras Tebu manis menjadi Gula Merah, Gula Putih, & Sirup.',
     accentColor: '#B8723E',
+  },
+  {
+    id: 'bakery',
+    name: 'Bakery (Toko Roti)',
+    shortName: 'Bakery',
+    emoji: '🥖',
+    unlockLevel: 1,
+    description: 'Panggang Roti Gandum, Roti Jagung Telur, & Kue Stroberi.',
+    accentColor: '#D97745',
   },
 ];
 
 export const RECIPES_CATALOG: ProductRecipeConfig[] = [
-  {
-    id: 'bread',
-    machineId: 'bakery',
-    name: 'Roti Gandum',
-    emoji: '🍞',
-    unlockLevel: 1,
-    craftSeconds: 3 * 60,
-    durationLabel: '3m',
-    sellPrice: 36,
-    xpReward: 24,
-    ingredients: [{ itemType: 'CROP', itemId: 'wheat', quantity: 2 }],
-  },
-  {
-    id: 'cornbread',
-    machineId: 'bakery',
-    name: 'Roti Jagung',
-    emoji: '🥐',
-    unlockLevel: 1,
-    craftSeconds: 7 * 60,
-    durationLabel: '7m',
-    sellPrice: 68,
-    xpReward: 42,
-    ingredients: [
-      { itemType: 'CROP', itemId: 'corn', quantity: 2 },
-      { itemType: 'CROP', itemId: 'wheat', quantity: 1 },
-    ],
-  },
-  {
-    id: 'berry_muffin',
-    machineId: 'bakery',
-    name: 'Muffin Stroberi',
-    emoji: '🧁',
-    unlockLevel: 2,
-    craftSeconds: 20 * 60,
-    durationLabel: '20m',
-    sellPrice: 175,
-    xpReward: 105,
-    ingredients: [
-      { itemType: 'CROP', itemId: 'wheat', quantity: 2 },
-      { itemType: 'CROP', itemId: 'strawberry', quantity: 1 },
-    ],
-  },
+  // 1. FEED MILL
   {
     id: 'chicken_feed',
     machineId: 'feed_mill',
-    name: 'Pakan Ayam',
+    name: 'Chicken Feed',
     emoji: '🥣',
     unlockLevel: 1,
-    craftSeconds: 4 * 60,
-    durationLabel: '4m',
-    sellPrice: 44,
-    xpReward: 28,
+    craftSeconds: 90,
+    outputQty: 2,
+    durationLabel: '1m 30d',
+    sellPrice: 22,
+    xpReward: 16,
     ingredients: [
       { itemType: 'CROP', itemId: 'wheat', quantity: 2 },
       { itemType: 'CROP', itemId: 'corn', quantity: 1 },
@@ -403,124 +417,269 @@ export const RECIPES_CATALOG: ProductRecipeConfig[] = [
   {
     id: 'cow_feed',
     machineId: 'feed_mill',
-    name: 'Pakan Sapi',
+    name: 'Cow Feed',
     emoji: '🧺',
-    unlockLevel: 2,
-    craftSeconds: 10 * 60,
-    durationLabel: '10m',
-    sellPrice: 118,
-    xpReward: 68,
+    unlockLevel: 1,
+    craftSeconds: 150,
+    outputQty: 2,
+    durationLabel: '2m 30d',
+    sellPrice: 38,
+    xpReward: 26,
     ingredients: [
       { itemType: 'CROP', itemId: 'corn', quantity: 1 },
       { itemType: 'CROP', itemId: 'soybean', quantity: 2 },
     ],
   },
+
+  // 2. DAIRY (Susu -> Krim, Mentega, Keju)
   {
     id: 'cream',
     machineId: 'dairy',
-    name: 'Krim Segar',
-    emoji: '🥛',
-    unlockLevel: 2,
-    craftSeconds: 12 * 60,
-    durationLabel: '12m',
-    sellPrice: 185,
-    xpReward: 96,
-    ingredients: [
-      { itemType: 'PRODUCT', itemId: 'cow_feed', quantity: 1 },
-      { itemType: 'CROP', itemId: 'carrot', quantity: 1 },
-    ],
+    name: 'Krim',
+    emoji: '🍦',
+    unlockLevel: 1,
+    craftSeconds: 4 * 60,
+    outputQty: 1,
+    durationLabel: '4m',
+    sellPrice: 95,
+    xpReward: 52,
+    ingredients: [{ itemType: 'PRODUCT', itemId: 'milk', quantity: 1 }],
   },
   {
     id: 'butter',
     machineId: 'dairy',
-    name: 'Mentega Harum',
+    name: 'Mentega',
     emoji: '🧈',
-    unlockLevel: 3,
-    craftSeconds: 25 * 60,
-    durationLabel: '25m',
-    sellPrice: 295,
-    xpReward: 155,
-    ingredients: [{ itemType: 'PRODUCT', itemId: 'cow_feed', quantity: 2 }],
+    unlockLevel: 2,
+    craftSeconds: 8 * 60,
+    outputQty: 1,
+    durationLabel: '8m',
+    sellPrice: 175,
+    xpReward: 92,
+    ingredients: [{ itemType: 'PRODUCT', itemId: 'milk', quantity: 2 }],
   },
+  {
+    id: 'cheese',
+    machineId: 'dairy',
+    name: 'Keju',
+    emoji: '🧀',
+    unlockLevel: 3,
+    craftSeconds: 15 * 60,
+    outputQty: 1,
+    durationLabel: '15m',
+    sellPrice: 270,
+    xpReward: 145,
+    ingredients: [{ itemType: 'PRODUCT', itemId: 'milk', quantity: 3 }],
+  },
+
+  // 3. SUGAR MILL (Tebu -> Gula Merah, Gula Putih, Sirup)
   {
     id: 'brown_sugar',
     machineId: 'sugar_mill',
     name: 'Gula Merah',
     emoji: '🟫',
-    unlockLevel: 3,
-    craftSeconds: 18 * 60,
-    durationLabel: '18m',
-    sellPrice: 310,
-    xpReward: 170,
+    unlockLevel: 2,
+    craftSeconds: 4 * 60,
+    outputQty: 1,
+    durationLabel: '4m',
+    sellPrice: 110,
+    xpReward: 62,
+    ingredients: [{ itemType: 'CROP', itemId: 'sugarcane', quantity: 1 }],
+  },
+  {
+    id: 'white_sugar',
+    machineId: 'sugar_mill',
+    name: 'Gula Putih',
+    emoji: '🍚',
+    unlockLevel: 2,
+    craftSeconds: 8 * 60,
+    outputQty: 1,
+    durationLabel: '8m',
+    sellPrice: 195,
+    xpReward: 108,
     ingredients: [{ itemType: 'CROP', itemId: 'sugarcane', quantity: 2 }],
   },
   {
     id: 'syrup',
     machineId: 'sugar_mill',
-    name: 'Sirup Manis',
+    name: 'Sirup',
     emoji: '🍯',
-    unlockLevel: 4,
-    craftSeconds: 35 * 60,
-    durationLabel: '35m',
-    sellPrice: 480,
-    xpReward: 265,
+    unlockLevel: 3,
+    craftSeconds: 14 * 60,
+    outputQty: 1,
+    durationLabel: '14m',
+    sellPrice: 310,
+    xpReward: 170,
     ingredients: [{ itemType: 'CROP', itemId: 'sugarcane', quantity: 3 }],
+  },
+
+  // 4. BAKERY
+  {
+    id: 'bread',
+    machineId: 'bakery',
+    name: 'Roti Gandum',
+    emoji: '🍞',
+    unlockLevel: 1,
+    craftSeconds: 3 * 60,
+    outputQty: 1,
+    durationLabel: '3m',
+    sellPrice: 42,
+    xpReward: 26,
+    ingredients: [{ itemType: 'CROP', itemId: 'wheat', quantity: 3 }],
+  },
+  {
+    id: 'cornbread',
+    machineId: 'bakery',
+    name: 'Roti Jagung',
+    emoji: '🥐',
+    unlockLevel: 1,
+    craftSeconds: 6 * 60,
+    outputQty: 1,
+    durationLabel: '6m',
+    sellPrice: 115,
+    xpReward: 64,
+    ingredients: [
+      { itemType: 'CROP', itemId: 'corn', quantity: 2 },
+      { itemType: 'PRODUCT', itemId: 'egg', quantity: 2 },
+    ],
+  },
+  {
+    id: 'berry_muffin',
+    machineId: 'bakery',
+    name: 'Kue Stroberi',
+    emoji: '🍰',
+    unlockLevel: 3,
+    craftSeconds: 18 * 60,
+    outputQty: 1,
+    durationLabel: '18m',
+    sellPrice: 420,
+    xpReward: 230,
+    ingredients: [
+      { itemType: 'CROP', itemId: 'strawberry', quantity: 2 },
+      { itemType: 'PRODUCT', itemId: 'cream', quantity: 1 },
+      { itemType: 'PRODUCT', itemId: 'white_sugar', quantity: 1 },
+    ],
   },
 ];
 
-export const UPGRADE_MATERIALS_CATALOG: UpgradeMaterialConfig[] = [
-  { id: 'nail', name: 'Paku Baja', emoji: '🔩', target: 'SILO' },
-  { id: 'panel', name: 'Panel Kayu', emoji: '🪵', target: 'SILO' },
-  { id: 'bolt', name: 'Baut Besi', emoji: '⚙️', target: 'BARN' },
-  { id: 'plank', name: 'Papan Jati', emoji: '🧱', target: 'BARN' },
+// === 8 KOSTUM PENUH BOBA BERSAMA (ILUSTRASI ASLI TERINTEGRASI) ===
+export const BOBA_OUTFITS_CATALOG: BobaOutfitCatalogItem[] = [
+  {
+    id: 'farmer',
+    name: 'Petani Kebun Klasik',
+    subtitle: 'Topi jerami & overall denim (Default)',
+    price: 0,
+    badgeEmoji: '👒',
+  },
+  {
+    id: 'winter',
+    name: 'Rajut Musim Dingin',
+    subtitle: 'Kupluk wol pink, syal hangat & sweater',
+    price: 160,
+    badgeEmoji: '🧣',
+  },
+  {
+    id: 'raincoat',
+    name: 'Jas Hujan Ceria',
+    subtitle: 'Topi hujan kuning & sepatu bot kebun',
+    price: 210,
+    badgeEmoji: '🌧️',
+  },
+  {
+    id: 'chef',
+    name: 'Chef Bakery',
+    subtitle: 'Topi koki putih & apron garis merah',
+    price: 260,
+    badgeEmoji: '👨‍🍳',
+  },
+  {
+    id: 'floral',
+    name: 'Mahkota Bunga Desa',
+    subtitle: 'Flower crown mekar & gaun musim semi',
+    price: 320,
+    badgeEmoji: '🌸',
+  },
+  {
+    id: 'gentleman',
+    name: 'Detektif Klasik',
+    subtitle: 'Topi baret tweed, kacamata bulat & rompi',
+    price: 380,
+    badgeEmoji: '👓',
+  },
+  {
+    id: 'bunny',
+    name: 'Hoodie Kelinci Pastel',
+    subtitle: 'Telinga kelinci lembut & hoodie lilac',
+    price: 450,
+    badgeEmoji: '🐰',
+  },
+  {
+    id: 'royal',
+    name: 'Raja & Ratu Kebun',
+    subtitle: 'Mahkota emas permata & jubah beludru',
+    price: 620,
+    badgeEmoji: '👑',
+  },
 ];
 
-export const BOBA_OUTFITS_CATALOG: BobaOutfitItem[] = [
-  { id: 'hat_straw', name: 'Topi Kebun Jerami', emoji: '👒', slot: 'hat', price: 85 },
-  { id: 'hat_magic', name: 'Topi Pesulap', emoji: '🎩', slot: 'hat', price: 150 },
-  { id: 'hat_crown', name: 'Mahkota Cinta', emoji: '👑', slot: 'hat', price: 380 },
-  { id: 'scarf_red', name: 'Syal Rajut Hangat', emoji: '🧣', slot: 'scarf', price: 95 },
-  { id: 'scarf_bow', name: 'Pita Satin Pink', emoji: '🎀', slot: 'scarf', price: 115 },
-  { id: 'glass_cool', name: 'Kacamata Hitam', emoji: '🕶️', slot: 'glasses', price: 130 },
-  { id: 'glass_round', name: 'Kacamata Baca', emoji: '👓', slot: 'glasses', price: 90 },
-  { id: 'shirt_tee', name: 'Kaos Pastel', emoji: '👕', slot: 'shirt', price: 110 },
-  { id: 'shirt_coat', name: 'Jaket Musim Semi', emoji: '🧥', slot: 'shirt', price: 220 },
-  { id: 'shirt_kimono', name: 'Kimono Sakura', emoji: '👘', slot: 'shirt', price: 420 },
-  { id: 'acc_boba', name: 'Cup Boba Susu', emoji: '🧋', slot: 'accessory', price: 140 },
-  { id: 'acc_balloon', name: 'Balon Hati', emoji: '🎈', slot: 'accessory', price: 165 },
-  { id: 'acc_guitar', name: 'Ukulele Kecil', emoji: '🎸', slot: 'accessory', price: 290 },
+// === SISTEM UPGRADE BANGUNAN (RUMAH LV 1-10, BARN LV 1-5, SILO LV 1-5) ===
+export const HOUSE_LEVEL_TIERS: BuildingLevelTier[] = [
+  { level: 1, title: 'Gubuk Kayu Kecil', upgradeCost: 0, capacity: 0, orderBonusPct: 0 },
+  { level: 2, title: 'Kabin Kayu Hangat', upgradeCost: 180, capacity: 10, orderBonusPct: 4 },
+  { level: 3, title: 'Rumah Bata Desa', upgradeCost: 320, capacity: 20, orderBonusPct: 8 },
+  { level: 4, title: 'Cottage Bunga Pink', upgradeCost: 520, capacity: 35, orderBonusPct: 12 },
+  { level: 5, title: 'Rumah Beranda Merah', upgradeCost: 780, capacity: 50, orderBonusPct: 16 },
+  { level: 6, title: 'Rumah Kayu 2 Lantai', upgradeCost: 1100, capacity: 70, orderBonusPct: 20 },
+  { level: 7, title: 'Villa Pastel Taman', upgradeCost: 1550, capacity: 95, orderBonusPct: 25 },
+  { level: 8, title: 'Manor Beranda Luas', upgradeCost: 2100, capacity: 120, orderBonusPct: 30 },
+  { level: 9, title: 'Chateau Menara Klasik', upgradeCost: 2850, capacity: 150, orderBonusPct: 36 },
+  { level: 10, title: 'Istana Air Mancur Cinta', upgradeCost: 3900, capacity: 200, orderBonusPct: 45 },
 ];
 
-export const FURNITURE_CATALOG: FurnitureCatalogItem[] = [
-  { id: 'sofa_rose', name: 'Sofa Beludru Rose', emoji: '🛋️', category: 'Sofa', price: 260 },
-  { id: 'lamp_warm', name: 'Lampu Tidur Hangat', emoji: '🪔', category: 'Lampu', price: 140 },
-  { id: 'lamp_sparkle', name: 'Lampu Hias Bintang', emoji: '✨', category: 'Lampu', price: 210 },
-  { id: 'rug_heart', name: 'Karpet Rajut Hati', emoji: '🧶', category: 'Karpet', price: 170 },
-  { id: 'pot_monstera', name: 'Pot Tanaman Hias', emoji: '🪴', category: 'Pot Tanaman', price: 125 },
-  { id: 'pot_bonsai', name: 'Pot Bunga Matahari', emoji: '🌻', category: 'Pot Tanaman', price: 195 },
-  { id: 'frame_couple', name: 'Bingkai Foto Kita', emoji: '🖼️', category: 'Bingkai Foto', price: 155 },
-  { id: 'tea_table', name: 'Meja Teh & Kue', emoji: '🍵', category: 'Meja Teh', price: 205 },
-  { id: 'cake_set', name: 'Meja Dessert Manis', emoji: '🍰', category: 'Meja Teh', price: 240 },
+export const BARN_LEVEL_TIERS: BuildingLevelTier[] = [
+  { level: 1, title: 'Gudang Kayu Awal', upgradeCost: 0, capacity: 50 },
+  { level: 2, title: 'Lumbung Merah Kecil', upgradeCost: 200, capacity: 90 },
+  { level: 3, title: 'Lumbung Merah Sedang', upgradeCost: 450, capacity: 145 },
+  { level: 4, title: 'Lumbung Kanopi Jerami', upgradeCost: 850, capacity: 220 },
+  { level: 5, title: 'Grand Barn Baling Ayam', upgradeCost: 1450, capacity: 320 },
 ];
 
-export const HOUSE_SLOTS_LABELS = [
-  'Sudut Kiri Atas (Lampu)',
-  'Dinding Tengah (Bingkai)',
-  'Sudut Kanan Atas (Tanaman)',
-  'Area Sofa Utama',
-  'Meja Tengah & Teh',
-  'Area Karpet Lantai',
+export const SILO_LEVEL_TIERS: BuildingLevelTier[] = [
+  { level: 1, title: 'Silo Barel Kayu', upgradeCost: 0, capacity: 50 },
+  { level: 2, title: 'Silo Atap Kerucut', upgradeCost: 180, capacity: 90 },
+  { level: 3, title: 'Silo Kubah Tinggi', upgradeCost: 420, capacity: 145 },
+  { level: 4, title: 'Silo Pipa Baja', upgradeCost: 800, capacity: 220 },
+  { level: 5, title: 'Menara Silo Kerajaan', upgradeCost: 1380, capacity: 320 },
 ];
+
+export function computeEffectiveBarnCapacity(state: GardenStateRow): number {
+  const barnTier =
+    BARN_LEVEL_TIERS.find((t) => t.level === (state.barn_level ?? 1)) ??
+    BARN_LEVEL_TIERS[0];
+  const houseTier =
+    HOUSE_LEVEL_TIERS.find((t) => t.level === (state.house_level ?? 1)) ??
+    HOUSE_LEVEL_TIERS[0];
+  return Math.max(state.barn_capacity ?? 50, barnTier.capacity + houseTier.capacity);
+}
+
+export function computeEffectiveSiloCapacity(state: GardenStateRow): number {
+  const siloTier =
+    SILO_LEVEL_TIERS.find((t) => t.level === (state.silo_level ?? 1)) ??
+    SILO_LEVEL_TIERS[0];
+  const houseTier =
+    HOUSE_LEVEL_TIERS.find((t) => t.level === (state.house_level ?? 1)) ??
+    HOUSE_LEVEL_TIERS[0];
+  return Math.max(state.silo_capacity ?? 50, siloTier.capacity + houseTier.capacity);
+}
 
 const ORDER_CUSTOMERS = [
-  { name: 'Kafe Bunga Desa', titles: ['Sarapan Pagi Hangat', 'Pesanan Roti Segar'] },
-  { name: 'Pasar Minggu', titles: ['Keranjang Panen Segar', 'Stok Sayur & Buah'] },
-  { name: 'Sekolah Kecil', titles: ['Bekal Anak-anak', 'Camilan Manis Sore'] },
-  { name: 'Peternakan Tetangga', titles: ['Pasokan Pakan Harian', 'Bantuan Lumbung'] },
-  { name: 'Toko Kue Cinta', titles: ['Bahan Kue Spesial', 'Pesanan Romantis'] },
+  { name: 'Kafe Bunga Desa', titles: ['Pesanan Sarapan Pagi', 'Stok Susu & Roti'] },
+  { name: 'Pasar Minggu', titles: ['Keranjang Panen Segar', 'Bahan Dapur Harian'] },
+  { name: 'Sekolah Kecil', titles: ['Bekal Anak Desa', 'Camilan Manis Siang'] },
+  { name: 'Toko Kue Cinta', titles: ['Pesanan Gula & Krim', 'Paket Spesial Pasangan'] },
 ];
 
-// Kurva XP lambat Hay Day: Math.floor(150 * Math.pow(level, 1.85))
+// Kurva XP Lambat: Math.floor(150 * Math.pow(level, 1.85))
 export function getGardenRequiredXp(level: number): number {
   return Math.floor(150 * Math.pow(Math.max(1, level), 1.85));
 }
@@ -567,12 +726,8 @@ export function getRecipeById(recipeId: string | null | undefined): ProductRecip
   return RECIPES_CATALOG.find((r) => r.id === recipeId) ?? null;
 }
 
-export function getMachineConfig(machineId: MachineId): MachineConfig {
-  return MACHINES_CATALOG.find((m) => m.id === machineId) ?? MACHINES_CATALOG[0];
-}
-
 export function getItemDisplayMeta(
-  itemType: GardenItemType,
+  itemType: GardenItemType | 'MATERIAL' | 'FURNITURE',
   itemId: string
 ): { name: string; emoji: string; basePrice: number } {
   if (itemType === 'CROP') {
@@ -584,34 +739,22 @@ export function getItemDisplayMeta(
     };
   }
   if (itemType === 'PRODUCT') {
+    if (itemId === 'egg' || itemId === 'milk') {
+      const ap = ANIMAL_PRODUCTS_META[itemId];
+      return { name: ap.name, emoji: ap.emoji, basePrice: ap.sellPrice };
+    }
     const rec = getRecipeById(itemId);
     return {
       name: rec?.name ?? itemId,
       emoji: rec?.emoji ?? '🍞',
-      basePrice: rec?.sellPrice ?? 30,
+      basePrice: rec?.sellPrice ?? 35,
     };
   }
-  if (itemType === 'MATERIAL') {
-    const mat = UPGRADE_MATERIALS_CATALOG.find((m) => m.id === itemId);
-    return {
-      name: mat?.name ?? itemId,
-      emoji: mat?.emoji ?? '🔩',
-      basePrice: 65,
-    };
-  }
-  if (itemType === 'OUTFIT') {
-    const out = BOBA_OUTFITS_CATALOG.find((o) => o.id === itemId);
-    return {
-      name: out?.name ?? itemId,
-      emoji: out?.emoji ?? '👒',
-      basePrice: out?.price ?? 100,
-    };
-  }
-  const fur = FURNITURE_CATALOG.find((f) => f.id === itemId);
+  const out = BOBA_OUTFITS_CATALOG.find((o) => o.id === itemId);
   return {
-    name: fur?.name ?? itemId,
-    emoji: fur?.emoji ?? '🛋️',
-    basePrice: fur?.price ?? 150,
+    name: out?.name ?? itemId,
+    emoji: out?.badgeEmoji ?? '👒',
+    basePrice: out?.price ?? 150,
   };
 }
 
@@ -623,11 +766,7 @@ export function getSiloUsedCount(inventory: GardenInventoryRow[]): number {
 
 export function getBarnUsedCount(inventory: GardenInventoryRow[]): number {
   return inventory
-    .filter(
-      (i) =>
-        (i.item_type === 'PRODUCT' || i.item_type === 'MATERIAL') &&
-        i.quantity > 0
-    )
+    .filter((i) => i.item_type === 'PRODUCT' && i.quantity > 0)
     .reduce((sum, i) => sum + i.quantity, 0);
 }
 
@@ -671,6 +810,7 @@ export function normalizeMachineState(
         jobId: job.jobId,
         recipeId: job.recipeId,
         productId: job.recipeId,
+        outputQty: job.outputQty ?? (getRecipeById(job.recipeId)?.outputQty ?? 1),
         finishedAt: job.readyAt,
       });
       changed = true;
@@ -682,71 +822,92 @@ export function normalizeMachineState(
   return { activeQueue: stillQueued, completed: rawCompleted, changed };
 }
 
+/**
+ * Status real-time seekor hewan di Kandang Ayam / Sapi.
+ * - BABY: butuh 3x pakan untuk jadi ADULT. Selama ready_at > nowMs sedang mengunyah pakan.
+ * - ADULT: jika ready_at !== null && ready_at <= nowMs -> hasil Telur/Susu siap dipanen!
+ *          jika ready_at > nowMs -> sedang makan/produksi.
+ *          jika ready_at === null -> lapar, siap diberi pakan.
+ */
+export function getAnimalLiveStatus(
+  animal: GardenAnimalRow,
+  nowMs = Date.now()
+): 'HUNGRY' | 'EATING' | 'PRODUCT_READY' {
+  if (!animal.ready_at) return 'HUNGRY';
+  const remMs = new Date(animal.ready_at).getTime() - nowMs;
+  if (remMs > 0) return 'EATING';
+  return animal.stage === 'ADULT' ? 'PRODUCT_READY' : 'HUNGRY';
+}
+
 export interface FullGardenBundle {
   state: GardenStateRow;
   plots: GardenPlotRow[];
   inventory: GardenInventoryRow[];
-  houseItems: GardenHouseItemRow[];
   machines: GardenMachineRow[];
   orders: GardenOrderRow[];
+  animals: GardenAnimalRow[];
 }
 
 function generateRandomOrderPayload(
   coupleId: string,
   slotIndex: number,
-  gardenLevel: number
+  gardenLevel: number,
+  houseLevel = 1
 ): Omit<GardenOrderRow, 'id'> {
   const unlockedSeeds = SEEDS_CATALOG.filter((s) => s.unlockLevel <= gardenLevel);
   const unlockedRecipes = RECIPES_CATALOG.filter(
-    (r) => r.unlockLevel <= gardenLevel
+    (r) =>
+      r.unlockLevel <= gardenLevel &&
+      r.id !== 'chicken_feed' &&
+      r.id !== 'cow_feed'
   );
   const customer =
-    ORDER_CUSTOMERS[(slotIndex + Math.floor(Math.random() * ORDER_CUSTOMERS.length)) % ORDER_CUSTOMERS.length];
+    ORDER_CUSTOMERS[
+      (slotIndex + Math.floor(Math.random() * ORDER_CUSTOMERS.length)) %
+        ORDER_CUSTOMERS.length
+    ];
   const title =
     customer.titles[Math.floor(Math.random() * customer.titles.length)];
 
   const reqs: OrderRequirement[] = [];
-
-  // Pilih 1 tanaman + 1 olahan (atau 2 tanaman di level awal)
   const cropChoice =
     unlockedSeeds[Math.floor(Math.random() * unlockedSeeds.length)] ??
     SEEDS_CATALOG[0];
-  const cropQty = cropChoice.growSeconds <= 600 ? 2 + (slotIndex % 3) : 1 + (slotIndex % 2);
-  reqs.push({ itemType: 'CROP', itemId: cropChoice.id, quantity: cropQty });
+  reqs.push({
+    itemType: 'CROP',
+    itemId: cropChoice.id,
+    quantity: cropChoice.growSeconds <= 600 ? 2 + (slotIndex % 2) : 2,
+  });
 
-  if (unlockedRecipes.length > 0 && (slotIndex % 2 === 0 || Math.random() > 0.3)) {
-    const prodChoice =
-      unlockedRecipes[Math.floor(Math.random() * unlockedRecipes.length)];
+  if (slotIndex % 3 === 1) {
     reqs.push({
       itemType: 'PRODUCT',
-      itemId: prodChoice.id,
-      quantity: prodChoice.craftSeconds <= 600 ? 1 + (slotIndex % 2) : 1,
+      itemId: Math.random() > 0.45 ? 'egg' : 'milk',
+      quantity: 2,
     });
-  } else {
-    const secondCrop =
-      unlockedSeeds.find((s) => s.id !== cropChoice.id) ?? cropChoice;
-    if (secondCrop.id !== cropChoice.id) {
-      reqs.push({ itemType: 'CROP', itemId: secondCrop.id, quantity: 2 });
-    }
+  } else if (unlockedRecipes.length > 0) {
+    const prod =
+      unlockedRecipes[Math.floor(Math.random() * unlockedRecipes.length)];
+    reqs.push({ itemType: 'PRODUCT', itemId: prod.id, quantity: 1 });
   }
 
   let baseCoins = 0;
   let baseXp = 0;
   for (const r of reqs) {
+    const meta = getItemDisplayMeta(r.itemType, r.itemId);
+    baseCoins += meta.basePrice * r.quantity;
     if (r.itemType === 'CROP') {
-      const s = getSeedById(r.itemId);
-      baseCoins += (s?.sellPrice ?? 10) * r.quantity;
-      baseXp += (s?.xpReward ?? 8) * r.quantity;
+      baseXp += (getSeedById(r.itemId)?.xpReward ?? 10) * r.quantity;
+    } else if (r.itemId === 'egg' || r.itemId === 'milk') {
+      baseXp += ANIMAL_PRODUCTS_META[r.itemId].xpReward * r.quantity;
     } else {
-      const p = getRecipeById(r.itemId);
-      baseCoins += (p?.sellPrice ?? 36) * r.quantity;
-      baseXp += (p?.xpReward ?? 24) * r.quantity;
+      baseXp += (getRecipeById(r.itemId)?.xpReward ?? 28) * r.quantity;
     }
   }
 
-  // Hadiah papan pesanan +45% Koin & +65% XP dibanding jual biasa
-  const rewardCoins = Math.max(25, Math.round(baseCoins * 1.45));
-  const rewardXp = Math.max(18, Math.round(baseXp * 1.65));
+  const houseBonusPct =
+    HOUSE_LEVEL_TIERS.find((t) => t.level === houseLevel)?.orderBonusPct ?? 0;
+  const coinMultiplier = 1.45 * (1 + houseBonusPct / 100);
 
   return {
     couple_id: coupleId,
@@ -754,8 +915,8 @@ function generateRandomOrderPayload(
     customer_name: customer.name,
     title,
     items: reqs,
-    reward_coins: rewardCoins,
-    reward_xp: rewardXp,
+    reward_coins: Math.max(28, Math.round(baseCoins * coinMultiplier)),
+    reward_xp: Math.max(20, Math.round(baseXp * 1.6)),
     cooldown_until: null,
     updated_at: new Date().toISOString(),
   };
@@ -779,12 +940,10 @@ export async function loadFullGardenBundle(
           couple_id: coupleId,
           garden_level: 1,
           garden_xp: 0,
-          coins: 150,
+          coins: 200,
           silo_capacity: 50,
           barn_capacity: 50,
           harvest_counts: {},
-          boba_outfits: {},
-          roadside_slots: [],
         },
         { onConflict: 'couple_id' }
       )
@@ -794,34 +953,46 @@ export async function loadFullGardenBundle(
     stateRow = inserted as GardenStateRow;
   }
 
+  const normalizedHouseLv = Math.max(1, Math.min(10, stateRow.house_level ?? 1));
+  const normalizedBarnLv = Math.max(1, Math.min(5, stateRow.barn_level ?? 1));
+  const normalizedSiloLv = Math.max(1, Math.min(5, stateRow.silo_level ?? 1));
+
   stateRow = {
     ...stateRow,
-    silo_capacity: stateRow.silo_capacity ?? 50,
-    barn_capacity: stateRow.barn_capacity ?? 50,
+    house_level: normalizedHouseLv,
+    barn_level: normalizedBarnLv,
+    silo_level: normalizedSiloLv,
+    boba_outfit:
+      typeof stateRow.boba_outfit === 'string' && stateRow.boba_outfit.trim()
+        ? stateRow.boba_outfit
+        : 'farmer',
     roadside_slots: Array.isArray(stateRow.roadside_slots)
       ? stateRow.roadside_slots
       : [],
   };
+  stateRow.barn_capacity = computeEffectiveBarnCapacity(stateRow);
+  stateRow.silo_capacity = computeEffectiveSiloCapacity(stateRow);
 
-  const [plotsRes, invRes, houseRes, machinesRes, ordersRes] = await Promise.all([
-    supabase
-      .from('garden_plots')
-      .select('*')
-      .eq('couple_id', coupleId)
-      .order('plot_index', { ascending: true }),
-    supabase.from('garden_inventory').select('*').eq('couple_id', coupleId),
-    supabase
-      .from('garden_house_items')
-      .select('*')
-      .eq('couple_id', coupleId)
-      .order('slot_index', { ascending: true }),
-    supabase.from('garden_machines').select('*').eq('couple_id', coupleId),
-    supabase
-      .from('garden_orders')
-      .select('*')
-      .eq('couple_id', coupleId)
-      .order('slot_index', { ascending: true }),
-  ]);
+  const [plotsRes, invRes, machinesRes, ordersRes, animalsRes] =
+    await Promise.all([
+      supabase
+        .from('garden_plots')
+        .select('*')
+        .eq('couple_id', coupleId)
+        .order('plot_index', { ascending: true }),
+      supabase.from('garden_inventory').select('*').eq('couple_id', coupleId),
+      supabase.from('garden_machines').select('*').eq('couple_id', coupleId),
+      supabase
+        .from('garden_orders')
+        .select('*')
+        .eq('couple_id', coupleId)
+        .order('slot_index', { ascending: true }),
+      supabase
+        .from('garden_animals')
+        .select('*')
+        .eq('couple_id', coupleId)
+        .order('slot_index', { ascending: true }),
+    ]);
 
   let machines = ((machinesRes.data as GardenMachineRow[]) ?? []).map((m) => ({
     ...m,
@@ -829,7 +1000,6 @@ export async function loadFullGardenBundle(
     completed: Array.isArray(m.completed) ? m.completed : [],
   }));
 
-  // Pastikan 4 mesin terdaftar di DB
   const missingMachines = MACHINES_CATALOG.filter(
     (cfg) => !machines.some((m) => m.machine_id === cfg.id)
   );
@@ -850,15 +1020,14 @@ export async function loadFullGardenBundle(
       )
       .select('*');
     if (createdMachines) {
-      const mergedMap = new Map<string, GardenMachineRow>();
+      const map = new Map<string, GardenMachineRow>();
       for (const m of [...machines, ...(createdMachines as GardenMachineRow[])]) {
-        mergedMap.set(m.machine_id, m);
+        map.set(m.machine_id, m);
       }
-      machines = Array.from(mergedMap.values());
+      machines = Array.from(map.values());
     }
   }
 
-  // Pastikan 4 slot Order Board terisi
   let orders = ((ordersRes.data as GardenOrderRow[]) ?? []).map((o) => ({
     ...o,
     items: Array.isArray(o.items) ? o.items : [],
@@ -879,7 +1048,12 @@ export async function loadFullGardenBundle(
 
   if (missingOrderSlots.length > 0) {
     const payloads = missingOrderSlots.map((slot) =>
-      generateRandomOrderPayload(coupleId, slot, stateRow!.garden_level)
+      generateRandomOrderPayload(
+        coupleId,
+        slot,
+        stateRow!.garden_level,
+        stateRow!.house_level
+      )
     );
     const { data: upsertedOrders } = await supabase
       .from('garden_orders')
@@ -896,18 +1070,43 @@ export async function loadFullGardenBundle(
     }
   }
 
+  // Jika tabel garden_animals sudah tersedia & pasangan belum punya hewan awal, beri 1 Anak Ayam gratis!
+  let animals = animalsRes.error
+    ? []
+    : ((animalsRes.data as GardenAnimalRow[]) ?? []);
+  if (!animalsRes.error && animals.length === 0) {
+    const { data: starterChick } = await supabase
+      .from('garden_animals')
+      .upsert(
+        {
+          couple_id: coupleId,
+          animal_type: 'CHICKEN',
+          slot_index: 0,
+          stage: 'BABY',
+          feed_count: 0,
+          ready_at: null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'couple_id,animal_type,slot_index' }
+      )
+      .select('*');
+    if (starterChick) {
+      animals = starterChick as GardenAnimalRow[];
+    }
+  }
+
   return {
     state: stateRow,
     plots: (plotsRes.data as GardenPlotRow[]) ?? [],
     inventory: (invRes.data as GardenInventoryRow[]) ?? [],
-    houseItems: (houseRes.data as GardenHouseItemRow[]) ?? [],
     machines,
     orders,
+    animals,
   };
 }
 
 /**
- * Tanam 1 atau beberapa plot sekaligus (Tap / Drag-to-Plant).
+ * Tanam 1 atau banyak plot sekaligus (Tap / Drag-to-Plant).
  */
 export async function plantSeedsBatch(params: {
   coupleId: string;
@@ -918,7 +1117,9 @@ export async function plantSeedsBatch(params: {
   plantedBy: string;
 }): Promise<number[]> {
   if (params.currentState.garden_level < params.seed.unlockLevel) {
-    throw new Error(`Benih ${params.seed.name} terbuka di Level ${params.seed.unlockLevel}.`);
+    throw new Error(
+      `${params.seed.name} terbuka di Level Kebun ${params.seed.unlockLevel}.`
+    );
   }
 
   const unlockedCount = computeUnlockedPlotCount(
@@ -938,7 +1139,7 @@ export async function plantSeedsBatch(params: {
     params.currentState.coins / Math.max(1, params.seed.seedCost)
   );
   if (maxAffordable <= 0) {
-    throw new Error('Koin bersama tidak cukup untuk membeli benih.');
+    throw new Error('Koin bersama tidak cukup untuk menanam benih ini.');
   }
 
   const targetIndices = emptyIndices.slice(0, maxAffordable);
@@ -975,70 +1176,14 @@ export async function plantSeedsBatch(params: {
   return targetIndices;
 }
 
-/**
- * Siram 1 atau beberapa plot sekaligus (-25% sisa waktu tumbuh).
- */
-export async function waterPlotsBatch(plots: GardenPlotRow[]): Promise<number[]> {
-  const now = Date.now();
-  const nowIso = new Date(now).toISOString();
-  const eligible = plots.filter((plot) => {
-    if (!plot.seed_id || !plot.ready_at) return false;
-    const rem = new Date(plot.ready_at).getTime() - now;
-    if (rem <= 0) return false;
-    if (plot.last_watered_at) {
-      const elapsed = now - new Date(plot.last_watered_at).getTime();
-      if (elapsed < WATER_COOLDOWN_MS) return false;
-    }
-    return true;
-  });
-
-  if (eligible.length === 0) {
-    if (plots.length === 1 && plots[0]?.last_watered_at) {
-      const waitMin = Math.max(
-        1,
-        Math.ceil(
-          (WATER_COOLDOWN_MS -
-            (now - new Date(plots[0].last_watered_at).getTime())) /
-            60_000
-        )
-      );
-      throw new Error(`Plot baru disiram. Tunggu ${waitMin} menit lagi.`);
-    }
-    return [];
-  }
-
-  const updates = eligible.map((plot) => {
-    const rem = Math.max(1000, new Date(plot.ready_at!).getTime() - now);
-    const nextRem = Math.max(1000, Math.floor(rem * (1 - WATER_TIME_CUT_RATIO)));
-    return {
-      couple_id: plot.couple_id,
-      plot_index: plot.plot_index,
-      seed_id: plot.seed_id,
-      planted_at: plot.planted_at,
-      ready_at: new Date(now + nextRem).toISOString(),
-      last_watered_at: nowIso,
-      planted_by: plot.planted_by,
-      updated_at: nowIso,
-    };
-  });
-
-  const { error } = await supabase
-    .from('garden_plots')
-    .upsert(updates, { onConflict: 'couple_id,plot_index' });
-  if (error) throw error;
-
-  return eligible.map((p) => p.plot_index);
-}
-
 export interface BatchHarvestSummary {
   harvestedPlotIndices: number[];
   totalXp: number;
   cropsStored: Record<string, number>;
-  bonusMaterial: UpgradeMaterialConfig | null;
 }
 
 /**
- * Panen 1 atau banyak plot sekaligus dengan sabit (Tap / Drag-to-Harvest) -> masuk ke Silo!
+ * Panen 1 atau banyak plot sekaligus dengan Sabit (Tap / Drag-to-Harvest) -> masuk ke Silo!
  */
 export async function harvestPlotsBatch(params: {
   plots: GardenPlotRow[];
@@ -1051,20 +1196,15 @@ export async function harvestPlotsBatch(params: {
     (p) => p.seed_id && p.ready_at && new Date(p.ready_at).getTime() <= now
   );
   if (readyPlots.length === 0) {
-    return {
-      harvestedPlotIndices: [],
-      totalXp: 0,
-      cropsStored: {},
-      bonusMaterial: null,
-    };
+    return { harvestedPlotIndices: [], totalXp: 0, cropsStored: {} };
   }
 
-  let availableSiloSpace =
-    (params.currentState.silo_capacity ?? 50) - getSiloUsedCount(params.inventory);
+  const siloCap = computeEffectiveSiloCapacity(params.currentState);
+  let availableSiloSpace = siloCap - getSiloUsedCount(params.inventory);
 
   if (availableSiloSpace <= 0) {
     throw new Error(
-      'Silo penuh! Jual hasil panen di Kios Tepi Jalan, penuhi Papan Pesanan, atau upgrade kapasitas Silo.'
+      'Silo penuh! Olah di Pabrik Pakan / Sugar Mill, jual di Kios, atau Upgrade Silo.'
     );
   }
 
@@ -1074,9 +1214,8 @@ export async function harvestPlotsBatch(params: {
 
   for (const plot of readyPlots) {
     const seed = getSeedById(plot.seed_id);
-    if (!seed) continue;
-    const yieldAmt = Math.min(seed.harvestYield, Math.max(1, availableSiloSpace));
-    if (availableSiloSpace < 1) break;
+    if (!seed || availableSiloSpace < 1) break;
+    const yieldAmt = Math.min(seed.harvestYield, availableSiloSpace);
     plotsToHarvest.push(plot);
     cropsAdded[seed.id] = (cropsAdded[seed.id] ?? 0) + yieldAmt;
     availableSiloSpace -= yieldAmt;
@@ -1089,7 +1228,6 @@ export async function harvestPlotsBatch(params: {
 
   const nowIso = new Date(now).toISOString();
 
-  // Kosongkan plot yang dipanen
   const clearedRows = plotsToHarvest.map((p) => ({
     couple_id: p.couple_id,
     plot_index: p.plot_index,
@@ -1106,40 +1244,13 @@ export async function harvestPlotsBatch(params: {
     .upsert(clearedRows, { onConflict: 'couple_id,plot_index' });
   if (clearErr) throw clearErr;
 
-  // Simpan tanaman ke Silo (garden_inventory item_type = CROP)
-  const invUpserts = Object.entries(cropsAdded).map(([cropId, added]) => {
-    const currentQty = getInventoryQty(params.inventory, 'CROP', cropId);
-    return {
-      couple_id: params.currentState.couple_id,
-      item_type: 'CROP' as GardenItemType,
-      item_id: cropId,
-      quantity: currentQty + added,
-      updated_at: nowIso,
-    };
-  });
-
-  // Drop material upgrade langka (20% peluang per batch panen jika Barn belum penuh)
-  let bonusMaterial: UpgradeMaterialConfig | null = null;
-  const barnSpace =
-    (params.currentState.barn_capacity ?? 50) - getBarnUsedCount(params.inventory);
-  if (barnSpace > 0 && Math.random() < Math.min(0.45, 0.16 * plotsToHarvest.length)) {
-    bonusMaterial =
-      UPGRADE_MATERIALS_CATALOG[
-        Math.floor(Math.random() * UPGRADE_MATERIALS_CATALOG.length)
-      ];
-    const currMatQty = getInventoryQty(
-      params.inventory,
-      'MATERIAL',
-      bonusMaterial.id
-    );
-    invUpserts.push({
-      couple_id: params.currentState.couple_id,
-      item_type: 'MATERIAL',
-      item_id: bonusMaterial.id,
-      quantity: currMatQty + 1,
-      updated_at: nowIso,
-    });
-  }
+  const invUpserts = Object.entries(cropsAdded).map(([cropId, added]) => ({
+    couple_id: params.currentState.couple_id,
+    item_type: 'CROP' as const,
+    item_id: cropId,
+    quantity: getInventoryQty(params.inventory, 'CROP', cropId) + added,
+    updated_at: nowIso,
+  }));
 
   const { error: invErr } = await supabase
     .from('garden_inventory')
@@ -1173,13 +1284,278 @@ export async function harvestPlotsBatch(params: {
     harvestedPlotIndices: plotsToHarvest.map((p) => p.plot_index),
     totalXp,
     cropsStored: cropsAdded,
-    bonusMaterial,
   };
 }
 
-/**
- * Masukkan resep ke antrean Mesin Produksi (Bakery / Feed Mill / Dairy / Sugar Mill).
- */
+// === KANDANG AYAM & SAPI (ANAK -> 3x PAKAN -> DEWASA -> TELUR / SUSU) ===
+
+export async function buyFarmAnimal(params: {
+  currentState: GardenStateRow;
+  existingAnimals: GardenAnimalRow[];
+  animalType: AnimalType;
+}): Promise<void> {
+  const cfg = ANIMAL_CONFIG[params.animalType];
+  const ofType = params.existingAnimals.filter(
+    (a) => a.animal_type === params.animalType
+  );
+  if (ofType.length >= cfg.maxSlots) {
+    throw new Error(`Kandang penuh (maksimal ${cfg.maxSlots} ekor).`);
+  }
+
+  const price = cfg.buyPrices[ofType.length] ?? cfg.buyPrices[cfg.buyPrices.length - 1];
+  if (params.currentState.coins < price) {
+    throw new Error(`Butuh ${price} Koin untuk membeli ${cfg.babyName}.`);
+  }
+
+  const usedSlots = new Set(ofType.map((a) => a.slot_index));
+  let slotIdx = 0;
+  while (usedSlots.has(slotIdx) && slotIdx < cfg.maxSlots) slotIdx++;
+
+  const nowIso = new Date().toISOString();
+
+  const { error: insErr } = await supabase.from('garden_animals').insert({
+    couple_id: params.currentState.couple_id,
+    animal_type: params.animalType,
+    slot_index: slotIdx,
+    stage: 'BABY',
+    feed_count: 0,
+    ready_at: null,
+    updated_at: nowIso,
+  });
+  if (insErr) {
+    throw new Error(
+      `Gagal membeli ternak: pastikan SQL tabel garden_animals sudah dijalankan (${insErr.message}).`
+    );
+  }
+
+  const { error: coinErr } = await supabase
+    .from('garden_state')
+    .update({
+      coins: params.currentState.coins - price,
+      updated_at: nowIso,
+    })
+    .eq('couple_id', params.currentState.couple_id);
+  if (coinErr) throw coinErr;
+}
+
+export async function feedFarmAnimal(params: {
+  animal: GardenAnimalRow;
+  currentState: GardenStateRow;
+  inventory: GardenInventoryRow[];
+}): Promise<{ grewToAdult: boolean; nextFeedCount: number }> {
+  const now = Date.now();
+  const status = getAnimalLiveStatus(params.animal, now);
+  if (status === 'EATING') {
+    throw new Error('Hewan sedang makan, tunggu timernya selesai.');
+  }
+  if (status === 'PRODUCT_READY') {
+    throw new Error('Ambil dulu hasil ternak sebelum memberi pakan lagi!');
+  }
+
+  const cfg = ANIMAL_CONFIG[params.animal.animal_type];
+  const feedOwned = getInventoryQty(
+    params.inventory,
+    'PRODUCT',
+    cfg.feedProductId
+  );
+  if (feedOwned < 1) {
+    throw new Error(
+      `Stok ${cfg.feedName} habis! Buat dulu di Feed Mill (Pabrik Pakan).`
+    );
+  }
+
+  const nowIso = new Date(now).toISOString();
+
+  // Kurangi 1 pakan dari Barn
+  const { error: invErr } = await supabase.from('garden_inventory').upsert(
+    {
+      couple_id: params.currentState.couple_id,
+      item_type: 'PRODUCT',
+      item_id: cfg.feedProductId,
+      quantity: Math.max(0, feedOwned - 1),
+      updated_at: nowIso,
+    },
+    { onConflict: 'couple_id,item_type,item_id' }
+  );
+  if (invErr) throw invErr;
+
+  const nextFeedCount = (params.animal.feed_count ?? 0) + 1;
+  const wasBaby = params.animal.stage === 'BABY';
+  const nextStage: AnimalStage =
+    nextFeedCount >= FEEDS_TO_GROW_ADULT ? 'ADULT' : 'BABY';
+  const grewToAdult = wasBaby && nextStage === 'ADULT';
+
+  const durationSec =
+    nextStage === 'ADULT' ? cfg.adultProduceSeconds : cfg.babyDigestSeconds;
+  const readyIso = new Date(now + durationSec * 1000).toISOString();
+
+  const { error: animErr } = await supabase
+    .from('garden_animals')
+    .update({
+      stage: nextStage,
+      feed_count: nextFeedCount,
+      ready_at: readyIso,
+      updated_at: nowIso,
+    })
+    .eq('id', params.animal.id);
+  if (animErr) throw animErr;
+
+  return { grewToAdult, nextFeedCount };
+}
+
+export async function collectAnimalProduct(params: {
+  animal: GardenAnimalRow;
+  currentState: GardenStateRow;
+  inventory: GardenInventoryRow[];
+}): Promise<{ productName: string; qty: number; earnedXp: number }> {
+  const now = Date.now();
+  if (getAnimalLiveStatus(params.animal, now) !== 'PRODUCT_READY') {
+    throw new Error('Hasil ternak belum siap diambil.');
+  }
+
+  const cfg = ANIMAL_CONFIG[params.animal.animal_type];
+  const barnCap = computeEffectiveBarnCapacity(params.currentState);
+  const barnFree = barnCap - getBarnUsedCount(params.inventory);
+  if (barnFree < 1) {
+    throw new Error('Barn penuh! Olah produk, jual di Kios, atau Upgrade Barn.');
+  }
+
+  const qty = Math.min(cfg.outputQty, barnFree);
+  const nowIso = new Date(now).toISOString();
+
+  const currentProdQty = getInventoryQty(
+    params.inventory,
+    'PRODUCT',
+    cfg.outputProductId
+  );
+
+  const { error: invErr } = await supabase.from('garden_inventory').upsert(
+    {
+      couple_id: params.currentState.couple_id,
+      item_type: 'PRODUCT',
+      item_id: cfg.outputProductId,
+      quantity: currentProdQty + qty,
+      updated_at: nowIso,
+    },
+    { onConflict: 'couple_id,item_type,item_id' }
+  );
+  if (invErr) throw invErr;
+
+  const { error: animErr } = await supabase
+    .from('garden_animals')
+    .update({
+      ready_at: null,
+      updated_at: nowIso,
+    })
+    .eq('id', params.animal.id);
+  if (animErr) throw animErr;
+
+  const { garden_level, garden_xp } = applyGardenXp(
+    params.currentState.garden_level,
+    params.currentState.garden_xp,
+    cfg.collectXp
+  );
+  await supabase
+    .from('garden_state')
+    .update({ garden_level, garden_xp, updated_at: nowIso })
+    .eq('couple_id', params.currentState.couple_id);
+
+  return {
+    productName: cfg.outputName,
+    qty,
+    earnedXp: cfg.collectXp,
+  };
+}
+
+// === UPGRADE LEVEL BANGUNAN (RUMAH LV 1-10, BARN LV 1-5, SILO LV 1-5) ===
+
+export async function upgradeFarmBuilding(params: {
+  currentState: GardenStateRow;
+  building: UpgradeableBuildingType;
+}): Promise<{ newLevel: number; newTitle: string }> {
+  const tiers =
+    params.building === 'HOUSE'
+      ? HOUSE_LEVEL_TIERS
+      : params.building === 'BARN'
+        ? BARN_LEVEL_TIERS
+        : SILO_LEVEL_TIERS;
+
+  const currentLv =
+    params.building === 'HOUSE'
+      ? params.currentState.house_level ?? 1
+      : params.building === 'BARN'
+        ? params.currentState.barn_level ?? 1
+        : params.currentState.silo_level ?? 1;
+
+  const nextTier = tiers.find((t) => t.level === currentLv + 1);
+  if (!nextTier) {
+    throw new Error('Bangunan sudah mencapai Level Maksimal!');
+  }
+
+  if (params.currentState.coins < nextTier.upgradeCost) {
+    throw new Error(
+      `Koin belum cukup! Butuh ${nextTier.upgradeCost} Koin untuk upgrade ke Lv.${nextTier.level}.`
+    );
+  }
+
+  const nextHouseLv =
+    params.building === 'HOUSE'
+      ? nextTier.level
+      : params.currentState.house_level ?? 1;
+  const nextBarnLv =
+    params.building === 'BARN'
+      ? nextTier.level
+      : params.currentState.barn_level ?? 1;
+  const nextSiloLv =
+    params.building === 'SILO'
+      ? nextTier.level
+      : params.currentState.silo_level ?? 1;
+
+  const previewState: GardenStateRow = {
+    ...params.currentState,
+    house_level: nextHouseLv,
+    barn_level: nextBarnLv,
+    silo_level: nextSiloLv,
+    barn_capacity: 0,
+    silo_capacity: 0,
+  };
+  const nextBarnCap = computeEffectiveBarnCapacity(previewState);
+  const nextSiloCap = computeEffectiveSiloCapacity(previewState);
+
+  // Bonus XP saat upgrade bangunan!
+  const upgradeXp = Math.round(nextTier.upgradeCost * 0.25);
+  const { garden_level, garden_xp } = applyGardenXp(
+    params.currentState.garden_level,
+    params.currentState.garden_xp,
+    upgradeXp
+  );
+
+  const { error } = await supabase
+    .from('garden_state')
+    .update({
+      coins: params.currentState.coins - nextTier.upgradeCost,
+      house_level: nextHouseLv,
+      barn_level: nextBarnLv,
+      silo_level: nextSiloLv,
+      barn_capacity: nextBarnCap,
+      silo_capacity: nextSiloCap,
+      garden_level,
+      garden_xp,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('couple_id', params.currentState.couple_id);
+
+  if (error) {
+    throw new Error(
+      `Gagal upgrade bangunan: pastikan SQL kolom house_level/barn_level/silo_level sudah dijalankan (${error.message}).`
+    );
+  }
+
+  return { newLevel: nextTier.level, newTitle: nextTier.title };
+}
+
+// === MESIN PRODUKSI ===
+
 export async function enqueueMachineRecipe(params: {
   coupleId: string;
   machine: GardenMachineRow;
@@ -1188,7 +1564,7 @@ export async function enqueueMachineRecipe(params: {
   inventory: GardenInventoryRow[];
 }): Promise<void> {
   if (params.currentState.garden_level < params.recipe.unlockLevel) {
-    throw new Error(`Resep ini terbuka di Level ${params.recipe.unlockLevel}.`);
+    throw new Error(`Resep terbuka di Level ${params.recipe.unlockLevel}.`);
   }
 
   const now = Date.now();
@@ -1197,23 +1573,21 @@ export async function enqueueMachineRecipe(params: {
     throw new Error('Slot antrean mesin penuh! Ambil produk selesai atau tambah slot.');
   }
   if (norm.completed.length >= 6) {
-    throw new Error('Nampan hasil produksi penuh! Ambil dulu produk yang sudah matang.');
+    throw new Error('Nampan hasil penuh! Ambil dulu produk yang sudah matang.');
   }
 
-  // Validasi bahan di Silo/Barn
   for (const ing of params.recipe.ingredients) {
     const owned = getInventoryQty(params.inventory, ing.itemType, ing.itemId);
     if (owned < ing.quantity) {
       const meta = getItemDisplayMeta(ing.itemType, ing.itemId);
       throw new Error(
-        `Bahan kurang: butuh ${ing.quantity} ${meta.emoji} ${meta.name} (tersedia ${owned}).`
+        `Bahan kurang: butuh ${ing.quantity} ${meta.emoji} ${meta.name} (ada ${owned}).`
       );
     }
   }
 
   const nowIso = new Date(now).toISOString();
 
-  // Kurangi bahan dari Silo/Barn
   const invUpdates = params.recipe.ingredients.map((ing) => {
     const canonicalId =
       ing.itemType === 'CROP'
@@ -1222,7 +1596,7 @@ export async function enqueueMachineRecipe(params: {
     const owned = getInventoryQty(params.inventory, ing.itemType, canonicalId);
     return {
       couple_id: params.coupleId,
-      item_type: ing.itemType as GardenItemType,
+      item_type: ing.itemType,
       item_id: canonicalId,
       quantity: Math.max(0, owned - ing.quantity),
       updated_at: nowIso,
@@ -1243,6 +1617,7 @@ export async function enqueueMachineRecipe(params: {
   const newJob: MachineQueueJob = {
     jobId: `${params.recipe.id}_${now}_${Math.random().toString(36).slice(2, 6)}`,
     recipeId: params.recipe.id,
+    outputQty: params.recipe.outputQty,
     startedAt: new Date(startMs).toISOString(),
     readyAt: new Date(readyMs).toISOString(),
   };
@@ -1258,9 +1633,6 @@ export async function enqueueMachineRecipe(params: {
   if (machErr) throw machErr;
 }
 
-/**
- * Ambil produk matang dari Mesin Produksi -> masuk ke Barn + dapat XP!
- */
 export async function collectMachineProducts(params: {
   coupleId: string;
   machine: GardenMachineRow;
@@ -1273,26 +1645,43 @@ export async function collectMachineProducts(params: {
     return { collectedCount: 0, earnedXp: 0 };
   }
 
-  const barnFree =
-    (params.currentState.barn_capacity ?? 50) - getBarnUsedCount(params.inventory);
+  const barnCap = computeEffectiveBarnCapacity(params.currentState);
+  let barnFree = barnCap - getBarnUsedCount(params.inventory);
   if (barnFree <= 0) {
-    throw new Error('Barn penuh! Penuhi Papan Pesanan, jual di Kios, atau upgrade Barn.');
+    throw new Error('Barn penuh! Upgrade Barn atau jual/gunakan stok dulu.');
   }
 
-  const toTake = norm.completed.slice(0, barnFree);
-  const remainingCompleted = norm.completed.slice(toTake.length);
-  const nowIso = new Date(now).toISOString();
+  const takenItems: MachineCompletedItem[] = [];
+  const remainingCompleted: MachineCompletedItem[] = [];
+  let totalCollectedUnits = 0;
 
+  for (const item of norm.completed) {
+    const qty = item.outputQty ?? 1;
+    if (barnFree >= qty) {
+      takenItems.push(item);
+      barnFree -= qty;
+      totalCollectedUnits += qty;
+    } else {
+      remainingCompleted.push(item);
+    }
+  }
+
+  if (takenItems.length === 0) {
+    throw new Error('Kapasitas sisa Barn tidak cukup untuk mengambil produk ini.');
+  }
+
+  const nowIso = new Date(now).toISOString();
   const tally: Record<string, number> = {};
   let earnedXp = 0;
-  for (const item of toTake) {
-    tally[item.productId] = (tally[item.productId] ?? 0) + 1;
-    earnedXp += getRecipeById(item.recipeId)?.xpReward ?? 24;
+  for (const item of takenItems) {
+    const qty = item.outputQty ?? 1;
+    tally[item.productId] = (tally[item.productId] ?? 0) + qty;
+    earnedXp += getRecipeById(item.recipeId)?.xpReward ?? 20;
   }
 
   const invUpserts = Object.entries(tally).map(([prodId, cnt]) => ({
     couple_id: params.coupleId,
-    item_type: 'PRODUCT' as GardenItemType,
+    item_type: 'PRODUCT' as const,
     item_id: prodId,
     quantity: getInventoryQty(params.inventory, 'PRODUCT', prodId) + cnt,
     updated_at: nowIso,
@@ -1323,7 +1712,7 @@ export async function collectMachineProducts(params: {
     .update({ garden_level, garden_xp, updated_at: nowIso })
     .eq('couple_id', params.coupleId);
 
-  return { collectedCount: toTake.length, earnedXp };
+  return { collectedCount: totalCollectedUnits, earnedXp };
 }
 
 export async function expandMachineQueueSlot(params: {
@@ -1356,9 +1745,8 @@ export async function expandMachineQueueSlot(params: {
     .eq('id', params.machine.id);
 }
 
-/**
- * Penuhi Pesanan Truk (Order Board) -> hadiah Koin + XP tinggi & generate pesanan baru.
- */
+// === PAPAN PESANAN & KIOS TEPI JALAN ===
+
 export async function fulfillGardenOrder(params: {
   order: GardenOrderRow;
   currentState: GardenStateRow;
@@ -1369,7 +1757,7 @@ export async function fulfillGardenOrder(params: {
     if (owned < req.quantity) {
       const meta = getItemDisplayMeta(req.itemType, req.itemId);
       throw new Error(
-        `Stok ${meta.emoji} ${meta.name} belum cukup (${owned}/${req.quantity}).`
+        `Stok ${meta.emoji} ${meta.name} kurang (${owned}/${req.quantity}).`
       );
     }
   }
@@ -1383,7 +1771,7 @@ export async function fulfillGardenOrder(params: {
     const owned = getInventoryQty(params.inventory, req.itemType, canonical);
     return {
       couple_id: params.currentState.couple_id,
-      item_type: req.itemType as GardenItemType,
+      item_type: req.itemType,
       item_id: canonical,
       quantity: Math.max(0, owned - req.quantity),
       updated_at: nowIso,
@@ -1415,7 +1803,8 @@ export async function fulfillGardenOrder(params: {
   const nextOrder = generateRandomOrderPayload(
     params.currentState.couple_id,
     params.order.slot_index,
-    garden_level
+    garden_level,
+    params.currentState.house_level ?? 1
   );
   await supabase
     .from('garden_orders')
@@ -1430,11 +1819,13 @@ export async function fulfillGardenOrder(params: {
 export async function trashAndRefreshOrder(params: {
   order: GardenOrderRow;
   gardenLevel: number;
+  houseLevel?: number;
 }): Promise<void> {
   const nextOrder = generateRandomOrderPayload(
     params.order.couple_id,
     params.order.slot_index,
-    params.gardenLevel
+    params.gardenLevel,
+    params.houseLevel ?? 1
   );
   nextOrder.cooldown_until = new Date(
     Date.now() + ORDER_TRASH_COOLDOWN_MS
@@ -1445,9 +1836,6 @@ export async function trashAndRefreshOrder(params: {
   if (error) throw error;
 }
 
-/**
- * Kios Tepi Jalan (Roadside Shop): pasang stok ke kios & klaim/bantu pasangan.
- */
 export async function listRoadsideItem(params: {
   currentState: GardenStateRow;
   inventory: GardenInventoryRow[];
@@ -1541,155 +1929,52 @@ export async function claimRoadsideSale(params: {
   return earned;
 }
 
-/**
- * Upgrade kapasitas Silo atau Barn (+25 kapasitas).
- */
-export async function upgradeStorageCapacity(params: {
+// === KOSTUM 1 BOBA BERSAMA ===
+
+export async function buySharedBobaOutfit(params: {
   currentState: GardenStateRow;
-  inventory: GardenInventoryRow[];
-  target: 'SILO' | 'BARN';
-}): Promise<number> {
-  const currentCap =
-    params.target === 'SILO'
-      ? params.currentState.silo_capacity ?? 50
-      : params.currentState.barn_capacity ?? 50;
-  const tier = Math.max(1, Math.floor((currentCap - 25) / 25));
-  const reqMatIds =
-    params.target === 'SILO' ? ['nail', 'panel'] : ['bolt', 'plank'];
-
-  let missingMatCount = 0;
-  for (const matId of reqMatIds) {
-    const have = getInventoryQty(params.inventory, 'MATERIAL', matId);
-    if (have < tier) {
-      missingMatCount += tier - have;
-    }
-  }
-
-  // Biaya dasar koin + tebus otomatis material yang kurang (90 koin/material)
-  const coinCost = 160 * tier + missingMatCount * 90;
-  if (params.currentState.coins < coinCost) {
-    throw new Error(`Butuh ${coinCost} Koin untuk upgrade kapasitas ${params.target}.`);
-  }
-
-  const nowIso = new Date().toISOString();
-  const matUpdates = reqMatIds.map((matId) => {
-    const have = getInventoryQty(params.inventory, 'MATERIAL', matId);
-    return {
-      couple_id: params.currentState.couple_id,
-      item_type: 'MATERIAL' as GardenItemType,
-      item_id: matId,
-      quantity: Math.max(0, have - Math.min(have, tier)),
-      updated_at: nowIso,
-    };
-  });
-
-  await supabase
-    .from('garden_inventory')
-    .upsert(matUpdates, { onConflict: 'couple_id,item_type,item_id' });
-
-  const nextCap = currentCap + 25;
-  const patch =
-    params.target === 'SILO'
-      ? { silo_capacity: nextCap }
-      : { barn_capacity: nextCap };
-
-  const { error } = await supabase
-    .from('garden_state')
-    .update({
-      ...patch,
-      coins: params.currentState.coins - coinCost,
-      updated_at: nowIso,
-    })
-    .eq('couple_id', params.currentState.couple_id);
-  if (error) throw error;
-
-  return nextCap;
-}
-
-export async function buyGardenShopItem(params: {
-  coupleId: string;
-  currentCoins: number;
-  itemType: 'OUTFIT' | 'FURNITURE';
-  itemId: string;
-  price: number;
+  outfit: BobaOutfitCatalogItem;
 }): Promise<void> {
-  if (params.currentCoins < params.price) {
-    throw new Error('Koin bersama belum cukup untuk membeli item ini.');
+  if (params.currentState.coins < params.outfit.price) {
+    throw new Error(`Butuh ${params.outfit.price} Koin untuk membeli kostum ini.`);
+  }
+  const nowIso = new Date().toISOString();
+
+  if (params.outfit.price > 0) {
+    const { error: invErr } = await supabase.from('garden_inventory').upsert(
+      {
+        couple_id: params.currentState.couple_id,
+        item_type: 'OUTFIT',
+        item_id: params.outfit.id,
+        quantity: 1,
+        updated_at: nowIso,
+      },
+      { onConflict: 'couple_id,item_type,item_id' }
+    );
+    if (invErr) throw invErr;
   }
 
-  const nowIso = new Date().toISOString();
   const { error: stateErr } = await supabase
     .from('garden_state')
     .update({
-      coins: params.currentCoins - params.price,
+      coins: params.currentState.coins - params.outfit.price,
+      boba_outfit: params.outfit.id,
       updated_at: nowIso,
     })
-    .eq('couple_id', params.coupleId);
+    .eq('couple_id', params.currentState.couple_id);
   if (stateErr) throw stateErr;
-
-  const { error: invErr } = await supabase.from('garden_inventory').upsert(
-    {
-      couple_id: params.coupleId,
-      item_type: params.itemType,
-      item_id: params.itemId,
-      quantity: 1,
-      updated_at: nowIso,
-    },
-    { onConflict: 'couple_id,item_type,item_id' }
-  );
-  if (invErr) throw invErr;
 }
 
-export async function equipBobaOutfitItem(params: {
-  currentState: GardenStateRow;
-  userId: string;
-  slot: OutfitSlot;
-  itemId: string | null;
+export async function equipSharedBobaOutfit(params: {
+  coupleId: string;
+  outfitId: string;
 }): Promise<void> {
-  const currentOutfits = params.currentState.boba_outfits ?? {};
-  const myOutfit: BobaOutfit = {
-    ...(currentOutfits[params.userId] ?? {}),
-    [params.slot]: params.itemId && params.itemId.trim() ? params.itemId : null,
-  };
-
   const { error } = await supabase
     .from('garden_state')
     .update({
-      boba_outfits: {
-        ...currentOutfits,
-        [params.userId]: myOutfit,
-      },
+      boba_outfit: params.outfitId,
       updated_at: new Date().toISOString(),
     })
-    .eq('couple_id', params.currentState.couple_id);
-
-  if (error) throw error;
-}
-
-export async function placeFurnitureInHouse(params: {
-  coupleId: string;
-  slotIndex: number;
-  furnitureId: string | null;
-  placedBy: string;
-}): Promise<void> {
-  if (!params.furnitureId) {
-    await supabase
-      .from('garden_house_items')
-      .delete()
-      .eq('couple_id', params.coupleId)
-      .eq('slot_index', params.slotIndex);
-    return;
-  }
-
-  const { error } = await supabase.from('garden_house_items').upsert(
-    {
-      couple_id: params.coupleId,
-      slot_index: params.slotIndex,
-      furniture_id: params.furnitureId,
-      placed_by: params.placedBy,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'couple_id,slot_index' }
-  );
+    .eq('couple_id', params.coupleId);
   if (error) throw error;
 }

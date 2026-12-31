@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Animated,
   Dimensions,
+  Easing,
   Image,
   PanResponder,
   Pressable,
@@ -20,31 +21,46 @@ import Svg, {
   Rect,
 } from 'react-native-svg';
 import { BobaCharacter } from './BobaCharacter';
-import type { ActiveFarmBrush } from './PlantMenuBubble';
 import {
-  MAX_GARDEN_PLOTS,
+  ANIMAL_SPRITES,
+  CROP_MATURE_SPRITES,
+  MACHINE_SPRITES,
+  PLOT_EMPTY_SPRITE,
+  SPECIAL_BUILDING_SPRITES,
+  getBarnSprite,
+  getHouseSprite,
+  getSiloSprite,
+} from './gardenSprites';
+import type { ActiveFarmBrush } from './PlantMenuBubble';
+import type { ShopModalTab } from './ShopModal';
+import {
+  computeEffectiveBarnCapacity,
+  computeEffectiveSiloCapacity,
+  getAnimalLiveStatus,
   getBarnUsedCount,
   getInventoryQty,
   getSeedById,
   getSiloUsedCount,
   normalizeMachineState,
-  type BobaOutfit,
+  type AnimalType,
+  type GardenAnimalRow,
   type GardenInventoryRow,
   type GardenMachineRow,
   type GardenOrderRow,
   type GardenPlotRow,
   type GardenStateRow,
   type MachineId,
+  type UpgradeableBuildingType,
 } from '@/services/gardenService';
 
-export const WORLD_WIDTH = 1320;
+export const WORLD_WIDTH = 1360;
 export const WORLD_HEIGHT = 960;
 
 const PLOT_COLS = 4;
-const PLOT_ORIGIN_X = 595;
-const PLOT_ORIGIN_Y = 385;
-const TILE_W = 116;
-const TILE_H = 64;
+const PLOT_ORIGIN_X = 610;
+const PLOT_ORIGIN_Y = 420;
+const TILE_W = 114;
+const TILE_H = 62;
 
 export interface PopParticle {
   id: string;
@@ -60,18 +76,19 @@ interface IsometricGridProps {
   inventory: GardenInventoryRow[];
   machines: GardenMachineRow[];
   orders: GardenOrderRow[];
+  animals: GardenAnimalRow[];
   unlockedPlotCount: number;
   selectedPlotIndex: number | null;
   activeBrush: ActiveFarmBrush;
-  bobaOutfit: BobaOutfit;
-  bobaOwnerLabel: string;
   nowMs: number;
   particles: PopParticle[];
   onTapPlot: (plotIndex: number) => void;
   onBrushSweepPlots: (plotIndices: number[]) => void;
+  onOpenBuildingUpgrade: (building: UpgradeableBuildingType) => void;
+  onOpenAnimalPen: (animalType: AnimalType) => void;
   onOpenMachine: (machineId: MachineId) => void;
   onOpenOrderBoard: () => void;
-  onOpenShopTab: (tab: 'silo_barn' | 'roadside' | 'boba' | 'house') => void;
+  onOpenShopTab: (tab: ShopModalTab) => void;
 }
 
 export function getPlotIsoCenter(plotIndex: number): { x: number; y: number } {
@@ -80,6 +97,13 @@ export function getPlotIsoCenter(plotIndex: number): { x: number; y: number } {
   const x = PLOT_ORIGIN_X + (col - row) * (TILE_W / 2);
   const y = PLOT_ORIGIN_Y + (col + row) * (TILE_H / 2);
   return { x, y };
+}
+
+function formatClockShort(remMs: number): string {
+  const totalSec = Math.max(0, Math.ceil(remMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 function FloatingParticleItem({ item }: { item: PopParticle }) {
@@ -95,15 +119,11 @@ function FloatingParticleItem({ item }: { item: PopParticle }) {
 
   const translateY = anim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, -54],
+    outputRange: [0, -56],
   });
   const opacity = anim.interpolate({
-    inputRange: [0, 0.7, 1],
+    inputRange: [0, 0.72, 1],
     outputRange: [1, 1, 0],
-  });
-  const scale = anim.interpolate({
-    inputRange: [0, 0.25, 1],
-    outputRange: [0.7, 1.12, 1],
   });
 
   return (
@@ -112,10 +132,10 @@ function FloatingParticleItem({ item }: { item: PopParticle }) {
       style={[
         styles.particleWrap,
         {
-          left: item.x - 60,
-          top: item.y - 36,
+          left: item.x - 62,
+          top: item.y - 38,
           opacity,
-          transform: [{ translateY }, { scale }],
+          transform: [{ translateY }],
         },
       ]}
     >
@@ -129,156 +149,32 @@ function FloatingParticleItem({ item }: { item: PopParticle }) {
 }
 
 /**
- * Tanaman vektor isometrik tambahan (Jagung, Kedelai, Tebu, Mawar, Kakao) & tunas muda.
+ * Tunas muda isometrik bersih di atas tanah saat tanaman sedang tumbuh.
  */
-function CustomIsoCropSvg({
-  seedId,
-  isMature,
-}: {
-  seedId: string;
-  isMature: boolean;
-}) {
-  if (!isMature) {
-    // Tunas hijau isometrik di atas alur tanah
-    return (
-      <Svg width={78} height={54} viewBox="0 0 78 54" style={styles.svgCropOverlay}>
-        <G>
-          {[
-            [26, 28],
-            [39, 22],
-            [52, 28],
-            [39, 35],
-          ].map(([cx, cy], idx) => (
-            <G key={idx}>
-              <Path
-                d={`M${cx} ${cy + 6} Q${cx - 6} ${cy - 4} ${cx - 10} ${cy - 2}`}
-                stroke="#4E9F3D"
-                strokeWidth={3}
-                strokeLinecap="round"
-                fill="none"
-              />
-              <Path
-                d={`M${cx} ${cy + 6} Q${cx + 6} ${cy - 6} ${cx + 10} ${cy - 2}`}
-                stroke="#6BCB56"
-                strokeWidth={3}
-                strokeLinecap="round"
-                fill="none"
-              />
-            </G>
-          ))}
-        </G>
-      </Svg>
-    );
-  }
-
-  if (seedId === 'corn') {
-    return (
-      <Svg width={86} height={68} viewBox="0 0 86 68" style={styles.svgCropOverlay}>
-        {[
-          [24, 42],
-          [38, 34],
-          [52, 34],
-          [62, 43],
-          [38, 49],
-          [50, 48],
-        ].map(([x, y], i) => (
-          <G key={i}>
-            <Line
-              x1={x}
-              y1={y + 10}
-              x2={x}
-              y2={y - 14}
-              stroke="#4F9A3E"
-              strokeWidth={4}
-              strokeLinecap="round"
-            />
-            <Ellipse cx={x - 3} cy={y - 3} rx={4} ry={7} fill="#F7CA3E" />
-            <Ellipse cx={x + 3} cy={y - 6} rx={3.5} ry={6.5} fill="#F4B41A" />
-          </G>
-        ))}
-      </Svg>
-    );
-  }
-
-  if (seedId === 'soybean') {
-    return (
-      <Svg width={84} height={60} viewBox="0 0 84 60" style={styles.svgCropOverlay}>
-        {[
-          [25, 36],
-          [42, 28],
-          [58, 36],
-          [35, 44],
-          [50, 44],
-        ].map(([x, y], i) => (
-          <G key={i}>
-            <Circle cx={x} cy={y} r={9} fill="#5EA847" />
-            <Circle cx={x + 4} cy={y - 3} r={7} fill="#79C45B" />
-            <Ellipse cx={x - 2} cy={y + 2} rx={3.5} ry={2} fill="#C6DF6C" />
-          </G>
-        ))}
-      </Svg>
-    );
-  }
-
-  if (seedId === 'sugarcane') {
-    return (
-      <Svg width={86} height={74} viewBox="0 0 86 74" style={styles.svgCropOverlay}>
-        {[24, 34, 44, 54, 62].map((x, i) => (
-          <G key={i}>
-            <Line
-              x1={x}
-              y1={56 - (i % 2) * 5}
-              x2={x}
-              y2={18 + (i % 2) * 4}
-              stroke="#7EC850"
-              strokeWidth={4.5}
-              strokeLinecap="round"
-            />
-            <Path
-              d={`M${x} 20 Q${x + 10} 12 ${x + 15} 18`}
-              stroke="#59A83A"
-              strokeWidth={3}
-              fill="none"
-            />
-          </G>
-        ))}
-      </Svg>
-    );
-  }
-
-  if (seedId === 'rose') {
-    return (
-      <Svg width={84} height={62} viewBox="0 0 84 62" style={styles.svgCropOverlay}>
-        {[
-          [26, 36],
-          [42, 28],
-          [58, 36],
-          [35, 45],
-          [50, 45],
-        ].map(([x, y], i) => (
-          <G key={i}>
-            <Circle cx={x} cy={y + 2} r={8.5} fill="#3E8E41" />
-            <Circle cx={x - 2} cy={y - 1} r={5} fill="#E14B6E" />
-            <Circle cx={x + 3} cy={y + 1} r={4} fill="#FF7597" />
-          </G>
-        ))}
-      </Svg>
-    );
-  }
-
-  // Cacao
+function GrowingSproutsSvg() {
   return (
-    <Svg width={86} height={68} viewBox="0 0 86 68" style={styles.svgCropOverlay}>
+    <Svg width={80} height={50} viewBox="0 0 80 50" style={styles.sproutSvg}>
       {[
-        [28, 38],
-        [44, 30],
-        [58, 39],
-        [43, 46],
-      ].map(([x, y], i) => (
-        <G key={i}>
-          <Circle cx={x} cy={y - 4} r={10} fill="#46893B" />
-          <Ellipse cx={x - 2} cy={y + 2} rx={4} ry={6} fill="#8F4F2B" />
-          <Ellipse cx={x + 4} cy={y} rx={3.5} ry={5} fill="#B86B35" />
+        [27, 26],
+        [40, 20],
+        [53, 26],
+        [40, 33],
+      ].map(([cx, cy], idx) => (
+        <G key={idx}>
+          <Path
+            d={`M${cx} ${cy + 6} Q${cx - 6} ${cy - 4} ${cx - 10} ${cy - 1}`}
+            stroke="#3E8E32"
+            strokeWidth={3}
+            strokeLinecap="round"
+            fill="none"
+          />
+          <Path
+            d={`M${cx} ${cy + 6} Q${cx + 6} ${cy - 5} ${cx + 10} ${cy - 1}`}
+            stroke="#65C750"
+            strokeWidth={3}
+            strokeLinecap="round"
+            fill="none"
+          />
         </G>
       ))}
     </Svg>
@@ -286,48 +182,48 @@ function CustomIsoCropSvg({
 }
 
 /**
- * Bangunan isometrik vektor bergaya Hay Day untuk Feed Mill, Dairy, & Sugar Mill.
+ * Radial Progress Ring + Badge Waktu (04:20) yang rapi di atas plot tumbuh.
  */
-function IsoMachineBuildingSvg({ machineId }: { machineId: MachineId }) {
-  if (machineId === 'feed_mill') {
-    return (
-      <Svg width={104} height={106} viewBox="0 0 104 106">
-        <Ellipse cx={52} cy={92} rx={38} ry={12} fill="rgba(45,72,28,0.22)" />
-        {/* Badan kincir pakan */}
-        <Polygon points="52,32 82,48 82,84 52,96 22,84 22,48" fill="#D99B52" stroke="#6E4423" strokeWidth={2.5} />
-        <Polygon points="52,14 86,46 52,60 18,46" fill="#C94A38" stroke="#6E4423" strokeWidth={2.5} />
-        {/* Baling-baling kincir */}
-        <Line x1={52} y1={42} x2={20} y2={16} stroke="#FFF6E5" strokeWidth={5} strokeLinecap="round" />
-        <Line x1={52} y1={42} x2={84} y2={68} stroke="#FFF6E5" strokeWidth={5} strokeLinecap="round" />
-        <Line x1={52} y1={42} x2={84} y2={16} stroke="#FFF6E5" strokeWidth={5} strokeLinecap="round" />
-        <Line x1={52} y1={42} x2={20} y2={68} stroke="#FFF6E5" strokeWidth={5} strokeLinecap="round" />
-        <Circle cx={52} cy={42} r={6} fill="#7B4B28" />
-      </Svg>
-    );
-  }
-  if (machineId === 'dairy') {
-    return (
-      <Svg width={104} height={100} viewBox="0 0 104 100">
-        <Ellipse cx={52} cy={88} rx={40} ry={11} fill="rgba(45,72,28,0.22)" />
-        <Polygon points="52,36 86,52 86,80 52,92 18,80 18,52" fill="#F5F9FC" stroke="#536878" strokeWidth={2.5} />
-        <Polygon points="52,16 90,48 52,64 14,48" fill="#4F95C9" stroke="#35668B" strokeWidth={2.5} />
-        {/* Tangki susu perak */}
-        <Rect x={62} y={56} width={16} height={24} rx={6} fill="#D9E4EC" stroke="#536878" strokeWidth={2} />
-        <Rect x={30} y={62} width={16} height={22} rx={3} fill="#8B5A2B" />
-      </Svg>
-    );
-  }
-  // Sugar Mill
+function PlotRadialTimer({
+  progressRatio,
+  timeText,
+}: {
+  progressRatio: number;
+  timeText: string;
+}) {
+  const size = 20;
+  const strokeWidth = 2.8;
+  const r = (size - strokeWidth) / 2;
+  const circ = 2 * Math.PI * r;
+  const clamped = Math.max(0.05, Math.min(1, progressRatio));
+  const dashOffset = circ * (1 - clamped);
+
   return (
-    <Svg width={104} height={100} viewBox="0 0 104 100">
-      <Ellipse cx={52} cy={88} rx={38} ry={11} fill="rgba(45,72,28,0.22)" />
-      <Polygon points="52,38 84,54 84,82 52,92 20,82 20,54" fill="#C47D46" stroke="#633A1B" strokeWidth={2.5} />
-      <Polygon points="52,20 88,50 52,64 16,50" fill="#8C522B" stroke="#522E14" strokeWidth={2.5} />
-      {/* Ketel tembaga sirup */}
-      <Circle cx={52} cy={66} r={14} fill="#E59A54" stroke="#633A1B" strokeWidth={2.5} />
-      <Rect x={66} y={14} width={10} height={24} rx={3} fill="#7B4826" />
-      <Circle cx={71} cy={9} r={5} fill="rgba(255,255,255,0.65)" />
-    </Svg>
+    <View pointerEvents="none" style={styles.radialTimerPill}>
+      <Svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        <Circle
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          stroke="rgba(255,255,255,0.28)"
+          strokeWidth={strokeWidth}
+          fill="none"
+        />
+        <Circle
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          stroke="#6EE768"
+          strokeWidth={strokeWidth}
+          strokeDasharray={`${circ} ${circ}`}
+          strokeDashoffset={dashOffset}
+          strokeLinecap="round"
+          fill="none"
+          transform={`rotate(-90 ${size / 2} ${size / 2})`}
+        />
+      </Svg>
+      <Text style={styles.radialTimerText}>{timeText}</Text>
+    </View>
   );
 }
 
@@ -337,37 +233,39 @@ export function IsometricGrid({
   inventory,
   machines,
   orders,
+  animals,
   unlockedPlotCount,
   selectedPlotIndex,
   activeBrush,
-  bobaOutfit,
-  bobaOwnerLabel,
   nowMs,
   particles,
   onTapPlot,
   onBrushSweepPlots,
+  onOpenBuildingUpgrade,
+  onOpenAnimalPen,
   onOpenMachine,
   onOpenOrderBoard,
   onOpenShopTab,
 }: IsometricGridProps) {
   const win = Dimensions.get('window');
-  const initialPanX = Math.round(win.width / 2 - PLOT_ORIGIN_X * 0.92);
-  const initialPanY = Math.round(win.height / 2 - PLOT_ORIGIN_Y * 0.92 - 20);
+  const initialPanX = Math.round(win.width / 2 - PLOT_ORIGIN_X * 0.9);
+  const initialPanY = Math.round(win.height / 2 - PLOT_ORIGIN_Y * 0.9 - 10);
 
   const panAnim = useRef(
     new Animated.ValueXY({ x: initialPanX, y: initialPanY })
   ).current;
-  const scaleAnim = useRef(new Animated.Value(0.92)).current;
+  const scaleAnim = useRef(new Animated.Value(0.9)).current;
+  const readyFloatAnim = useRef(new Animated.Value(0)).current;
 
   const camRef = useRef({
     x: initialPanX,
     y: initialPanY,
-    scale: 0.92,
+    scale: 0.9,
   });
   const gestureStartRef = useRef({
     x: initialPanX,
     y: initialPanY,
-    scale: 0.92,
+    scale: 0.9,
     pinchDist: 0,
   });
 
@@ -382,6 +280,28 @@ export function IsometricGrid({
   unlockedCountRef.current = unlockedPlotCount;
   const onSweepRef = useRef(onBrushSweepPlots);
   onSweepRef.current = onBrushSweepPlots;
+
+  // Animasi ikon melayang saat tanaman siap panen
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(readyFloatAnim, {
+          toValue: -6,
+          duration: 750,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+        Animated.timing(readyFloatAnim, {
+          toValue: 0,
+          duration: 750,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [readyFloatAnim]);
 
   const clampCamera = useCallback(
     (nx: number, ny: number, sc: number) => {
@@ -399,6 +319,9 @@ export function IsometricGrid({
     []
   );
 
+  /**
+   * Diamond Hitbox presisi & responsif untuk Tap/Drag di grid isometrik.
+   */
   const hitTestPlotAtPageCoord = useCallback(
     (pageX: number, pageY: number): number | null => {
       const localX = pageX - containerWinOffset.current.x;
@@ -407,14 +330,14 @@ export function IsometricGrid({
       const wy = (localY - camRef.current.y) / camRef.current.scale;
 
       let bestIdx: number | null = null;
-      let bestScore = 1.15;
+      let bestScore = 1.18;
       for (let i = 0; i < unlockedCountRef.current; i++) {
         const c = getPlotIsoCenter(i);
-        const normDist =
-          Math.abs(wx - c.x) / (TILE_W * 0.54) +
-          Math.abs(wy - c.y) / (TILE_H * 0.62);
-        if (normDist < bestScore) {
-          bestScore = normDist;
+        const diamondScore =
+          Math.abs(wx - c.x) / (TILE_W * 0.6) +
+          Math.abs(wy - c.y) / (TILE_H * 0.72);
+        if (diamondScore < bestScore) {
+          bestScore = diamondScore;
           bestIdx = i;
         }
       }
@@ -436,7 +359,7 @@ export function IsometricGrid({
         onMoveShouldSetPanResponder: (evt, gs) => {
           if (activeBrushRef.current !== null) return true;
           if (evt.nativeEvent.touches.length >= 2) return true;
-          return Math.hypot(gs.dx, gs.dy) > 6;
+          return Math.hypot(gs.dx, gs.dy) > 7;
         },
         onPanResponderGrant: (evt) => {
           refreshContainerMeasure();
@@ -489,7 +412,7 @@ export function IsometricGrid({
             );
             if (gestureStartRef.current.pinchDist > 10) {
               const nextScale = Math.max(
-                0.58,
+                0.56,
                 Math.min(
                   1.42,
                   gestureStartRef.current.scale *
@@ -531,8 +454,8 @@ export function IsometricGrid({
 
   const adjustZoom = (delta: number, reset = false) => {
     const nextScale = reset
-      ? 0.92
-      : Math.max(0.58, Math.min(1.42, camRef.current.scale + delta));
+      ? 0.9
+      : Math.max(0.56, Math.min(1.42, camRef.current.scale + delta));
     const nextPos = reset
       ? { x: initialPanX, y: initialPanY }
       : clampCamera(camRef.current.x, camRef.current.y, nextScale);
@@ -554,6 +477,8 @@ export function IsometricGrid({
 
   const siloUsed = getSiloUsedCount(inventory);
   const barnUsed = getBarnUsedCount(inventory);
+  const siloCap = computeEffectiveSiloCapacity(state);
+  const barnCap = computeEffectiveBarnCapacity(state);
 
   const deliverableOrderCount = useMemo(() => {
     return orders.filter(
@@ -573,13 +498,29 @@ export function IsometricGrid({
     if (!row) return null;
     const norm = normalizeMachineState(row, nowMs);
     if (norm.completed.length > 0) {
-      return { text: `✨ ${norm.completed.length} Siap!`, color: '#2E9E4F' };
+      return { text: `✨ ${norm.completed.length}`, color: '#2E9E4F' };
     }
     if (norm.activeQueue.length > 0) {
-      return { text: `⚙️ ${norm.activeQueue.length} Olah`, color: '#D9822B' };
+      return { text: `⚙️ ${norm.activeQueue.length}`, color: '#D9822B' };
     }
     return null;
   };
+
+  const chickens = useMemo(
+    () => animals.filter((a) => a.animal_type === 'CHICKEN'),
+    [animals]
+  );
+  const cows = useMemo(
+    () => animals.filter((a) => a.animal_type === 'COW'),
+    [animals]
+  );
+
+  const chickenReadyCount = chickens.filter(
+    (a) => getAnimalLiveStatus(a, nowMs) === 'PRODUCT_READY'
+  ).length;
+  const cowReadyCount = cows.filter(
+    (a) => getAnimalLiveStatus(a, nowMs) === 'PRODUCT_READY'
+  ).length;
 
   const plotMap = useMemo(() => {
     const m = new Map<number, GardenPlotRow>();
@@ -606,105 +547,65 @@ export function IsometricGrid({
           },
         ]}
       >
-        {/* === LATAR PETA ISOMETRIK 2.5D (PADANG RUMPUT, SUNGAI, JALAN TANAH, PAGAR & POHON) === */}
+        {/* === LATAR PADANG RUMPUT ISOMETRIK, JALUR TANAH MELINGKAR, SUNGAI & PEPOHONAN === */}
         <Svg
           width={WORLD_WIDTH}
           height={WORLD_HEIGHT}
           viewBox={`0 0 ${WORLD_WIDTH} ${WORLD_HEIGHT}`}
           style={StyleSheet.absoluteFill}
         >
-          {/* Padang rumput hangat bergaya Hay Day */}
           <Rect width={WORLD_WIDTH} height={WORLD_HEIGHT} fill="#9FD36A" />
 
-          {/* Pola lembut petak padang isometrik */}
+          {/* Hamparan rumput lembut ladang tengah */}
           <Polygon
-            points="595,280 910,450 595,635 285,450"
+            points="610,335 880,490 610,650 340,490"
             fill="#93C95E"
-            opacity={0.7}
+            opacity={0.72}
           />
-          <Ellipse cx={540} cy={220} rx={360} ry={120} fill="#A9DC75" opacity={0.65} />
 
-          {/* Sungai berkelok & kolam sejuk di tepi timur/selatan */}
+          {/* Sungai timur yang jernih */}
           <Path
-            d="M 1120 0 Q 1190 210 1235 420 Q 1270 670 1040 850 Q 860 950 690 960 L 1320 960 L 1320 0 Z"
+            d="M 1185 0 Q 1245 240 1275 470 Q 1300 710 1120 885 L 1360 960 L 1360 0 Z"
             fill="#69C3E8"
           />
           <Path
-            d="M 1145 0 Q 1210 215 1255 425 Q 1285 675 1065 860"
-            stroke="#9BE0FA"
-            strokeWidth={10}
+            d="M 1208 0 Q 1265 245 1292 475 Q 1312 700 1145 880"
+            stroke="#A0E2FA"
+            strokeWidth={9}
             fill="none"
             opacity={0.65}
           />
-          {/* Daun teratai di kolam */}
-          <Ellipse cx={1165} cy={760} rx={18} ry={9} fill="#5BB450" />
-          <Ellipse cx={1205} cy={790} rx={14} ry={7} fill="#6BC75E" />
 
-          {/* Jalan raya desa depan Kios Tepi Jalan */}
+          {/* Jalan Desa Selatan */}
           <Path
-            d="M 0 790 Q 420 875 940 960 L 0 960 Z"
+            d="M 0 805 Q 460 885 1030 960 L 0 960 Z"
             fill="#DFBE8B"
           />
-          <Path
-            d="M 0 790 Q 420 875 940 960"
-            stroke="#C79F67"
-            strokeWidth={6}
-            fill="none"
-          />
 
-          {/* Jalan setapak tanah penghubung bangunan & ladang */}
+          {/* Cincin Jalur Tanah tempat Boba Berjalan (sesuai PATH_NODES) */}
           <Path
-            d="M 255 290 Q 400 305 565 270 Q 740 250 885 305 Q 1005 360 1040 500 Q 980 650 890 715"
+            d="M 345 305 Q 485 292 635 295 Q 785 298 882 345 Q 892 430 885 505 Q 845 605 765 655 Q 665 672 565 668 Q 440 658 350 618 Q 338 545 340 475 Z"
             stroke="#E5C693"
             strokeWidth={34}
-            strokeLinecap="round"
+            strokeLinejoin="round"
             fill="none"
           />
           <Path
-            d="M 380 300 Q 320 480 325 650 Q 375 745 460 795"
+            d="M 565 668 L 560 760"
             stroke="#E5C693"
-            strokeWidth={32}
+            strokeWidth={28}
             strokeLinecap="round"
             fill="none"
           />
 
-          {/* Pagar kayu isometrik mengelilingi kebun */}
+          {/* Pepohonan rindang tepi kebun */}
           {[
-            [320, 380, 535, 265],
-            [655, 265, 865, 380],
-            [865, 530, 645, 655],
-          ].map(([x1, y1, x2, y2], idx) => (
-            <G key={`fence_${idx}`}>
-              <Line
-                x1={x1}
-                y1={y1}
-                x2={x2}
-                y2={y2}
-                stroke="#8D5B32"
-                strokeWidth={5}
-                strokeLinecap="round"
-              />
-              <Line
-                x1={x1}
-                y1={y1 + 9}
-                x2={x2}
-                y2={y2 + 9}
-                stroke="#A87042"
-                strokeWidth={4}
-                strokeLinecap="round"
-              />
-            </G>
-          ))}
-
-          {/* Pepohonan rindang dekoratif di tepian lembah */}
-          {[
-            [95, 130, 1.1],
-            [135, 420, 1.0],
-            [115, 660, 1.15],
-            [355, 95, 0.95],
-            [780, 95, 1.05],
-            [1045, 145, 1.1],
-            [755, 815, 1.0],
+            [75, 110, 1.05],
+            [68, 430, 1.0],
+            [80, 710, 1.12],
+            [355, 78, 0.92],
+            [1135, 115, 1.05],
+            [1140, 725, 1.0],
           ].map(([tx, ty, sc], idx) => (
             <G
               key={`tree_${idx}`}
@@ -720,188 +621,304 @@ export function IsometricGrid({
           ))}
         </Svg>
 
-        {/* === BANGUNAN KEBUN & MESIN PRODUKSI === */}
-        {/* 1. Rumah Kayu Bersama */}
+        {/* === 1. RUMAH UTAMA (Lv 1-10) === */}
         <Pressable
-          onPress={() => onOpenShopTab('house')}
-          style={[styles.buildingNode, { left: 145, top: 120 }]}
+          onPress={() => onOpenBuildingUpgrade('HOUSE')}
+          style={[styles.buildingNode, { left: 145, top: 96, zIndex: 245 }]}
         >
           <Image
-            source={require('../../../assets/garden/house.png')}
-            style={{ width: 146, height: 146 }}
-            resizeMode="contain"
-          />
-          <View style={styles.buildingLabel}>
-            <Text style={styles.buildingLabelText}>🏡 Rumah Kita</Text>
-          </View>
-        </Pressable>
-
-        {/* 2. Red Barn */}
-        <Pressable
-          onPress={() => onOpenShopTab('silo_barn')}
-          style={[styles.buildingNode, { left: 415, top: 88 }]}
-        >
-          <Image
-            source={require('../../../assets/garden/barn.png')}
-            style={{ width: 136, height: 136 }}
+            source={getHouseSprite(state.house_level)}
+            style={{ width: 158, height: 152 }}
             resizeMode="contain"
           />
           <View style={styles.buildingLabel}>
             <Text style={styles.buildingLabelText}>
-              🏚️ Barn {barnUsed}/{state.barn_capacity ?? 50}
+              🏡 Rumah Lv.{state.house_level}
             </Text>
           </View>
         </Pressable>
 
-        {/* 3. Wooden Silo */}
+        {/* === 2. BARN (Lv 1-5) === */}
         <Pressable
-          onPress={() => onOpenShopTab('silo_barn')}
-          style={[styles.buildingNode, { left: 598, top: 76 }]}
+          onPress={() => onOpenBuildingUpgrade('BARN')}
+          style={[styles.buildingNode, { left: 412, top: 82, zIndex: 220 }]}
         >
           <Image
-            source={require('../../../assets/garden/silo.png')}
-            style={{ width: 98, height: 146 }}
+            source={getBarnSprite(state.barn_level)}
+            style={{ width: 142, height: 138 }}
             resizeMode="contain"
           />
           <View style={styles.buildingLabel}>
             <Text style={styles.buildingLabelText}>
-              🌾 Silo {siloUsed}/{state.silo_capacity ?? 50}
+              🏚️ Barn Lv.{state.barn_level} ({barnUsed}/{barnCap})
             </Text>
           </View>
         </Pressable>
 
-        {/* 4. Bakery */}
+        {/* === 3. SILO (Lv 1-5) === */}
         <Pressable
-          onPress={() => onOpenMachine('bakery')}
-          style={[styles.buildingNode, { left: 825, top: 126 }]}
+          onPress={() => onOpenBuildingUpgrade('SILO')}
+          style={[styles.buildingNode, { left: 592, top: 68, zIndex: 215 }]}
         >
-          {(() => {
-            const b = getMachineBadge('bakery');
-            return b ? (
-              <View style={[styles.statusFloatBadge, { backgroundColor: b.color }]}>
-                <Text style={styles.statusFloatText}>{b.text}</Text>
-              </View>
-            ) : null;
-          })()}
           <Image
-            source={require('../../../assets/garden/bakery.png')}
-            style={{ width: 134, height: 142 }}
+            source={getSiloSprite(state.silo_level)}
+            style={{ width: 108, height: 148 }}
             resizeMode="contain"
           />
           <View style={styles.buildingLabel}>
-            <Text style={styles.buildingLabelText}>🥖 Bakery</Text>
+            <Text style={styles.buildingLabelText}>
+              🌾 Silo Lv.{state.silo_level} ({siloUsed}/{siloCap})
+            </Text>
           </View>
         </Pressable>
 
-        {/* 5. Feed Mill */}
+        {/* === 4. FEED MILL === */}
         <Pressable
           onPress={() => onOpenMachine('feed_mill')}
-          style={[styles.buildingNode, { left: 995, top: 285 }]}
+          style={[styles.buildingNode, { left: 772, top: 88, zIndex: 230 }]}
         >
           {(() => {
             const b = getMachineBadge('feed_mill');
             return b ? (
-              <View style={[styles.statusFloatBadge, { backgroundColor: b.color }]}>
-                <Text style={styles.statusFloatText}>{b.text}</Text>
+              <View style={[styles.floatPill, { backgroundColor: b.color }]}>
+                <Text style={styles.floatPillText}>{b.text}</Text>
               </View>
             ) : null;
           })()}
-          <IsoMachineBuildingSvg machineId="feed_mill" />
+          <Image
+            source={MACHINE_SPRITES.feed_mill}
+            style={{ width: 130, height: 144 }}
+            resizeMode="contain"
+          />
           <View style={styles.buildingLabel}>
-            <Text style={styles.buildingLabelText}>🌾 Feed Mill</Text>
+            <Text style={styles.buildingLabelText}>Feed Mill</Text>
           </View>
         </Pressable>
 
-        {/* 6. Dairy */}
+        {/* === 5. BAKERY === */}
+        <Pressable
+          onPress={() => onOpenMachine('bakery')}
+          style={[styles.buildingNode, { left: 952, top: 142, zIndex: 280 }]}
+        >
+          {(() => {
+            const b = getMachineBadge('bakery');
+            return b ? (
+              <View style={[styles.floatPill, { backgroundColor: b.color }]}>
+                <Text style={styles.floatPillText}>{b.text}</Text>
+              </View>
+            ) : null;
+          })()}
+          <Image
+            source={MACHINE_SPRITES.bakery}
+            style={{ width: 134, height: 140 }}
+            resizeMode="contain"
+          />
+          <View style={styles.buildingLabel}>
+            <Text style={styles.buildingLabelText}>Bakery</Text>
+          </View>
+        </Pressable>
+
+        {/* === 6. KANDANG AYAM (CHICKEN COOP + SPRITE ANAK/DEWASA) === */}
+        <Pressable
+          onPress={() => onOpenAnimalPen('CHICKEN')}
+          style={[styles.buildingNode, { left: 112, top: 325, zIndex: 460 }]}
+        >
+          {chickenReadyCount > 0 ? (
+            <View style={[styles.floatPill, { backgroundColor: '#2E9E4F' }]}>
+              <Text style={styles.floatPillText}>
+                🥚 {chickenReadyCount} Siap!
+              </Text>
+            </View>
+          ) : null}
+          <View style={{ width: 162, height: 138 }}>
+            <Image
+              source={ANIMAL_SPRITES.chicken_coop}
+              style={{ width: 162, height: 138 }}
+              resizeMode="contain"
+            />
+            {chickens.slice(0, 4).map((ch, idx) => {
+              const offsets = [
+                { left: 32, top: 76 },
+                { left: 94, top: 82 },
+                { left: 62, top: 94 },
+                { left: 112, top: 62 },
+              ];
+              const pos = offsets[idx] ?? offsets[0];
+              const isAdult = ch.stage === 'ADULT';
+              return (
+                <Image
+                  key={ch.id}
+                  source={
+                    isAdult
+                      ? ANIMAL_SPRITES.chicken_adult
+                      : ANIMAL_SPRITES.chick_baby
+                  }
+                  style={{
+                    position: 'absolute',
+                    left: pos.left,
+                    top: pos.top,
+                    width: isAdult ? 32 : 24,
+                    height: isAdult ? 34 : 26,
+                  }}
+                  resizeMode="contain"
+                />
+              );
+            })}
+          </View>
+          <View style={styles.buildingLabel}>
+            <Text style={styles.buildingLabelText}>
+              🐔 Kandang Ayam ({chickens.length}/4)
+            </Text>
+          </View>
+        </Pressable>
+
+        {/* === 7. KANDANG SAPI (COW PASTURE + SPRITE ANAK/DEWASA) === */}
+        <Pressable
+          onPress={() => onOpenAnimalPen('COW')}
+          style={[styles.buildingNode, { left: 108, top: 512, zIndex: 635 }]}
+        >
+          {cowReadyCount > 0 ? (
+            <View style={[styles.floatPill, { backgroundColor: '#2E9E4F' }]}>
+              <Text style={styles.floatPillText}>
+                🥛 {cowReadyCount} Siap!
+              </Text>
+            </View>
+          ) : null}
+          <View style={{ width: 170, height: 132 }}>
+            <Image
+              source={ANIMAL_SPRITES.cow_pasture}
+              style={{ width: 170, height: 132 }}
+              resizeMode="contain"
+            />
+            {cows.slice(0, 4).map((cw, idx) => {
+              const offsets = [
+                { left: 28, top: 56 },
+                { left: 88, top: 64 },
+                { left: 54, top: 76 },
+                { left: 106, top: 46 },
+              ];
+              const pos = offsets[idx] ?? offsets[0];
+              const isAdult = cw.stage === 'ADULT';
+              return (
+                <Image
+                  key={cw.id}
+                  source={
+                    isAdult ? ANIMAL_SPRITES.cow_adult : ANIMAL_SPRITES.calf_baby
+                  }
+                  style={{
+                    position: 'absolute',
+                    left: pos.left,
+                    top: pos.top,
+                    width: isAdult ? 44 : 34,
+                    height: isAdult ? 38 : 30,
+                  }}
+                  resizeMode="contain"
+                />
+              );
+            })}
+          </View>
+          <View style={styles.buildingLabel}>
+            <Text style={styles.buildingLabelText}>
+              🐄 Kandang Sapi ({cows.length}/4)
+            </Text>
+          </View>
+        </Pressable>
+
+        {/* === 8. DAIRY === */}
         <Pressable
           onPress={() => onOpenMachine('dairy')}
-          style={[styles.buildingNode, { left: 1020, top: 465 }]}
+          style={[styles.buildingNode, { left: 960, top: 352, zIndex: 486 }]}
         >
           {(() => {
             const b = getMachineBadge('dairy');
             return b ? (
-              <View style={[styles.statusFloatBadge, { backgroundColor: b.color }]}>
-                <Text style={styles.statusFloatText}>{b.text}</Text>
+              <View style={[styles.floatPill, { backgroundColor: b.color }]}>
+                <Text style={styles.floatPillText}>{b.text}</Text>
               </View>
             ) : null;
           })()}
-          <IsoMachineBuildingSvg machineId="dairy" />
+          <Image
+            source={MACHINE_SPRITES.dairy}
+            style={{ width: 146, height: 138 }}
+            resizeMode="contain"
+          />
           <View style={styles.buildingLabel}>
-            <Text style={styles.buildingLabelText}>
-              🥛 Dairy {state.garden_level < 2 ? '(Lv.2)' : ''}
-            </Text>
+            <Text style={styles.buildingLabelText}>Dairy</Text>
           </View>
         </Pressable>
 
-        {/* 7. Sugar Mill */}
+        {/* === 9. SUGAR MILL === */}
         <Pressable
           onPress={() => onOpenMachine('sugar_mill')}
-          style={[styles.buildingNode, { left: 875, top: 625 }]}
+          style={[styles.buildingNode, { left: 932, top: 536, zIndex: 675 }]}
         >
           {(() => {
             const b = getMachineBadge('sugar_mill');
             return b ? (
-              <View style={[styles.statusFloatBadge, { backgroundColor: b.color }]}>
-                <Text style={styles.statusFloatText}>{b.text}</Text>
+              <View style={[styles.floatPill, { backgroundColor: b.color }]}>
+                <Text style={styles.floatPillText}>{b.text}</Text>
               </View>
             ) : null;
           })()}
-          <IsoMachineBuildingSvg machineId="sugar_mill" />
+          <Image
+            source={MACHINE_SPRITES.sugar_mill}
+            style={{ width: 144, height: 144 }}
+            resizeMode="contain"
+          />
           <View style={styles.buildingLabel}>
             <Text style={styles.buildingLabelText}>
-              🍯 Sugar Mill {state.garden_level < 3 ? '(Lv.3)' : ''}
+              Sugar Mill {state.garden_level < 2 ? '(Lv.2)' : ''}
             </Text>
           </View>
         </Pressable>
 
-        {/* 8. Papan Pesanan (Order Board) */}
+        {/* === 10. PAPAN PESANAN === */}
         <Pressable
           onPress={onOpenOrderBoard}
-          style={[styles.buildingNode, { left: 220, top: 535 }]}
+          style={[styles.buildingNode, { left: 308, top: 658, zIndex: 780 }]}
         >
           {deliverableOrderCount > 0 ? (
-            <View style={[styles.statusFloatBadge, { backgroundColor: '#2E9E4F' }]}>
-              <Text style={styles.statusFloatText}>
-                🚚 {deliverableOrderCount} Siap!
+            <View style={[styles.floatPill, { backgroundColor: '#2E9E4F' }]}>
+              <Text style={styles.floatPillText}>
+                🚚 {deliverableOrderCount}
               </Text>
             </View>
           ) : null}
           <Image
-            source={require('../../../assets/garden/order_board.png')}
-            style={{ width: 108, height: 128 }}
+            source={SPECIAL_BUILDING_SPRITES.order_board}
+            style={{ width: 106, height: 124 }}
             resizeMode="contain"
           />
           <View style={styles.buildingLabel}>
-            <Text style={styles.buildingLabelText}>📋 Pesanan</Text>
+            <Text style={styles.buildingLabelText}>Pesanan</Text>
           </View>
         </Pressable>
 
-        {/* 9. Kios Tepi Jalan (Roadside Shop) */}
+        {/* === 11. KIOS TEPI JALAN === */}
         <Pressable
           onPress={() => onOpenShopTab('roadside')}
-          style={[styles.buildingNode, { left: 390, top: 675 }]}
+          style={[styles.buildingNode, { left: 488, top: 704, zIndex: 835 }]}
         >
           {(state.roadside_slots?.length ?? 0) > 0 ? (
-            <View style={[styles.statusFloatBadge, { backgroundColor: '#E15B78' }]}>
-              <Text style={styles.statusFloatText}>
-                🪙 {state.roadside_slots.length} Dijual
+            <View style={[styles.floatPill, { backgroundColor: '#E15B78' }]}>
+              <Text style={styles.floatPillText}>
+                🪙 {state.roadside_slots.length}
               </Text>
             </View>
           ) : null}
           <Image
-            source={require('../../../assets/garden/roadside_shop.png')}
-            style={{ width: 132, height: 136 }}
+            source={SPECIAL_BUILDING_SPRITES.roadside_shop}
+            style={{ width: 132, height: 134 }}
             resizeMode="contain"
           />
           <View style={styles.buildingLabel}>
-            <Text style={styles.buildingLabelText}>🏪 Kios Jalan</Text>
+            <Text style={styles.buildingLabelText}>Kios Jalan</Text>
           </View>
         </Pressable>
 
-        {/* === GRID PLOT TANAH ISOMETRIK 4x4 (16 PLOT) === */}
-        {Array.from({ length: MAX_GARDEN_PLOTS }).map((_, plotIndex) => {
+        {/* === GRID PLOT TANAH ISOMETRIK BERSIH (TANPA TEKS LABEL #1/#2) === */}
+        {Array.from({ length: unlockedPlotCount }).map((_, plotIndex) => {
           const center = getPlotIsoCenter(plotIndex);
-          const unlocked = plotIndex < unlockedPlotCount;
           const plot = plotMap.get(plotIndex) ?? null;
           const seed = getSeedById(plot?.seed_id);
 
@@ -911,18 +928,15 @@ export function IsometricGrid({
           const plantedMs = plot?.planted_at
             ? new Date(plot.planted_at).getTime()
             : 0;
-          const isReady = Boolean(seed && readyMs <= nowMs);
-          const progressPct =
+          const remMs = readyMs - nowMs;
+          const isReady = Boolean(seed && remMs <= 0);
+          const progressRatio =
             seed && !isReady && readyMs > plantedMs
-              ? Math.min(
-                  99,
-                  Math.max(
-                    5,
-                    Math.round(
-                      ((nowMs - plantedMs) /
-                        Math.max(1000, readyMs - plantedMs)) *
-                        100
-                    )
+              ? Math.max(
+                  0.04,
+                  Math.min(
+                    0.99,
+                    (nowMs - plantedMs) / Math.max(1000, readyMs - plantedMs)
                   )
                 )
               : 0;
@@ -930,43 +944,13 @@ export function IsometricGrid({
           const isSelected = selectedPlotIndex === plotIndex;
           const isSwept = sweptPreview.includes(plotIndex);
 
-          if (!unlocked) {
-            return (
-              <View
-                key={`plot_${plotIndex}`}
-                pointerEvents="none"
-                style={[
-                  styles.lockedPlotTile,
-                  {
-                    left: center.x - 42,
-                    top: center.y - 22,
-                    zIndex: 10 + Math.floor(center.y / 10),
-                  },
-                ]}
-              >
-                <Text style={styles.lockedPlotText}>🔒 #{plotIndex + 1}</Text>
-              </View>
-            );
-          }
-
-          const useNativeSprite =
-            isReady &&
-            (seed?.id === 'wheat' ||
-              seed?.id === 'carrot' ||
-              seed?.id === 'strawberry');
-
-          const spriteSource =
-            useNativeSprite && seed?.id === 'wheat'
-              ? require('../../../assets/garden/plot_wheat.png')
-              : useNativeSprite && seed?.id === 'carrot'
-                ? require('../../../assets/garden/plot_carrot.png')
-                : useNativeSprite && seed?.id === 'strawberry'
-                  ? require('../../../assets/garden/plot_strawberry.png')
-                  : require('../../../assets/garden/plot_empty.png');
+          const matureSprite =
+            isReady && seed ? CROP_MATURE_SPRITES[seed.id] : null;
 
           return (
             <Pressable
               key={`plot_${plotIndex}`}
+              hitSlop={14}
               onPress={() => {
                 if (!activeBrush) {
                   onTapPlot(plotIndex);
@@ -976,55 +960,60 @@ export function IsometricGrid({
                 styles.plotTileWrap,
                 {
                   left: center.x - 58,
-                  top: center.y - 44,
-                  zIndex: 10 + Math.floor(center.y / 8),
+                  top: center.y - 48,
+                  zIndex: Math.round(center.y),
                 },
                 (isSelected || isSwept) && styles.plotTileHighlighted,
               ]}
             >
               <Image
-                source={spriteSource}
+                source={matureSprite ?? PLOT_EMPTY_SPRITE}
                 style={[
                   styles.plotSprite,
-                  useNativeSprite && styles.plotSpriteTall,
+                  matureSprite ? styles.plotSpriteMature : null,
                 ]}
                 resizeMode="contain"
               />
 
-              {seed && !useNativeSprite ? (
-                <CustomIsoCropSvg seedId={seed.id} isMature={isReady} />
+              {seed && !isReady ? <GrowingSproutsSvg /> : null}
+
+              {/* Radial Timer & Badge Waktu (04:20) hanya saat sedang tumbuh */}
+              {seed && !isReady ? (
+                <PlotRadialTimer
+                  progressRatio={progressRatio}
+                  timeText={formatClockShort(remMs)}
+                />
               ) : null}
 
+              {/* Ikon Panen Melayang saat Siap Panen */}
               {isReady && seed ? (
-                <View style={styles.readySparkleBadge}>
-                  <Text style={styles.readySparkleText}>{seed.emoji} ✨</Text>
-                </View>
-              ) : seed ? (
-                <View style={styles.growProgressBadge}>
-                  <Text style={styles.growProgressText}>
-                    {plot?.last_watered_at ? '💧 ' : ''}
-                    {progressPct}%
-                  </Text>
-                </View>
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.readyFloatIcon,
+                    { transform: [{ translateY: readyFloatAnim }] },
+                  ]}
+                >
+                  <Text style={styles.readyFloatEmoji}>{seed.emoji}</Text>
+                </Animated.View>
               ) : null}
             </Pressable>
           );
         })}
 
-        {/* === KARAKTER BERUANG BOBA BERJALAN BEBAS === */}
+        {/* === 1 KARAKTER BOBA BERSAMA (WALKABLE PATHFINDING + DYNAMIC DEPTH Z-INDEX) === */}
         <BobaCharacter
-          outfit={bobaOutfit}
-          ownerLabel={bobaOwnerLabel}
+          outfitId={state.boba_outfit}
           onPress={() => onOpenShopTab('boba')}
         />
 
-        {/* === PARTIKEL POP ANIMASI (+XP / +PANEN -> SILO / SIRAM) === */}
+        {/* === PARTIKEL ANIMASI POP (+XP / +PANEN) === */}
         {particles.map((pt) => (
           <FloatingParticleItem key={pt.id} item={pt} />
         ))}
       </Animated.View>
 
-      {/* Kontrol Zoom Cepat 1-Tangan */}
+      {/* Kontrol Zoom */}
       <View style={styles.zoomControls}>
         <Pressable onPress={() => adjustZoom(0.16)} style={styles.zoomBtn}>
           <Ionicons name="add" size={18} color="#5B371D" />
@@ -1053,32 +1042,30 @@ const styles = StyleSheet.create({
   buildingNode: {
     position: 'absolute',
     alignItems: 'center',
-    zIndex: 25,
   },
   buildingLabel: {
     marginTop: -6,
-    backgroundColor: 'rgba(67, 40, 22, 0.86)',
+    backgroundColor: 'rgba(62, 37, 19, 0.86)',
     paddingHorizontal: 9,
-    paddingVertical: 3,
+    paddingVertical: 2.5,
     borderRadius: 99,
     borderWidth: 1,
     borderColor: '#E8C38E',
   },
   buildingLabelText: {
-    fontSize: 10.5,
+    fontSize: 10,
     fontWeight: '800',
     color: '#FFF9EC',
   },
-  statusFloatBadge: {
+  floatPill: {
     marginBottom: -4,
-    paddingHorizontal: 9,
-    paddingVertical: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
     borderRadius: 99,
     borderWidth: 1.5,
     borderColor: '#FFFFFF',
-    zIndex: 30,
   },
-  statusFloatText: {
+  floatPillText: {
     fontSize: 10,
     fontWeight: '900',
     color: '#FFFFFF',
@@ -1086,77 +1073,67 @@ const styles = StyleSheet.create({
   plotTileWrap: {
     position: 'absolute',
     width: 116,
-    height: 86,
+    height: 92,
     alignItems: 'center',
     justifyContent: 'flex-end',
   },
   plotTileHighlighted: {
-    transform: [{ scale: 1.07 }],
+    transform: [{ scale: 1.08 }],
   },
   plotSprite: {
     width: 114,
     height: 74,
   },
-  plotSpriteTall: {
-    height: 86,
+  plotSpriteMature: {
+    width: 116,
+    height: 90,
   },
-  svgCropOverlay: {
+  sproutSvg: {
     position: 'absolute',
     bottom: 12,
   },
-  readySparkleBadge: {
+  radialTimerPill: {
     position: 'absolute',
-    top: 2,
-    backgroundColor: 'rgba(255, 248, 220, 0.92)',
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
+    top: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(42, 27, 15, 0.84)',
+    paddingLeft: 4,
+    paddingRight: 7,
+    paddingVertical: 2.5,
     borderRadius: 99,
     borderWidth: 1,
-    borderColor: '#E6A832',
+    borderColor: 'rgba(255, 238, 204, 0.45)',
   },
-  readySparkleText: {
-    fontSize: 10,
+  radialTimerText: {
+    fontSize: 9.5,
     fontWeight: '900',
-    color: '#7C4D12',
+    color: '#FFF9EC',
   },
-  growProgressBadge: {
+  readyFloatIcon: {
     position: 'absolute',
-    bottom: 6,
-    backgroundColor: 'rgba(54, 34, 18, 0.78)',
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    borderRadius: 99,
-  },
-  growProgressText: {
-    fontSize: 9,
-    fontWeight: '800',
-    color: '#FFF7E5',
-  },
-  lockedPlotTile: {
-    position: 'absolute',
-    width: 84,
-    height: 44,
-    borderRadius: 16,
+    top: -4,
+    backgroundColor: 'rgba(255, 250, 232, 0.94)',
+    width: 26,
+    height: 26,
+    borderRadius: 13,
     borderWidth: 1.5,
-    borderStyle: 'dashed',
-    borderColor: 'rgba(92, 62, 34, 0.42)',
-    backgroundColor: 'rgba(122, 178, 72, 0.45)',
+    borderColor: '#E5A93B',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  lockedPlotText: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    color: '#4F3920',
+  readyFloatEmoji: {
+    fontSize: 14,
   },
   particleWrap: {
     position: 'absolute',
-    width: 120,
+    width: 124,
     alignItems: 'center',
-    zIndex: 90,
+    zIndex: 1500,
   },
   particlePill: {
-    backgroundColor: 'rgba(255, 252, 242, 0.95)',
+    backgroundColor: 'rgba(255, 252, 242, 0.96)',
     paddingHorizontal: 9,
     paddingVertical: 3.5,
     borderRadius: 99,
@@ -1171,7 +1148,7 @@ const styles = StyleSheet.create({
     right: 12,
     top: 96,
     gap: 7,
-    zIndex: 55,
+    zIndex: 1100,
   },
   zoomBtn: {
     width: 36,

@@ -12,6 +12,8 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AnimalPenModal } from '@/components/garden/AnimalPenModal';
+import { BuildingUpgradeModal } from '@/components/garden/BuildingUpgradeModal';
 import {
   IsometricGrid,
   getPlotIsoCenter,
@@ -33,14 +35,20 @@ import {
 } from '@/lib/coupleSession';
 import { supabase } from '@/lib/supabase';
 import {
-  buyGardenShopItem,
+  buyFarmAnimal,
+  buySharedBobaOutfit,
   claimRoadsideSale,
+  collectAnimalProduct,
   collectMachineProducts,
+  computeEffectiveBarnCapacity,
+  computeEffectiveSiloCapacity,
   computeUnlockedPlotCount,
   enqueueMachineRecipe,
-  equipBobaOutfitItem,
+  equipSharedBobaOutfit,
   expandMachineQueueSlot,
+  feedFarmAnimal,
   fulfillGardenOrder,
+  getAnimalLiveStatus,
   getBarnUsedCount,
   getGardenRequiredXp,
   getInventoryQty,
@@ -50,19 +58,20 @@ import {
   listRoadsideItem,
   loadFullGardenBundle,
   normalizeMachineState,
-  placeFurnitureInHouse,
   plantSeedsBatch,
   trashAndRefreshOrder,
-  upgradeStorageCapacity,
-  waterPlotsBatch,
+  upgradeFarmBuilding,
+  type AnimalType,
+  type BobaOutfitCatalogItem,
   type FullGardenBundle,
+  type GardenAnimalRow,
   type GardenMachineRow,
   type GardenOrderRow,
   type GardenPlotRow,
   type MachineId,
-  type OutfitSlot,
   type ProductRecipeConfig,
   type SeedConfig,
+  type UpgradeableBuildingType,
 } from '@/services/gardenService';
 
 export default function BobaGardenScreen() {
@@ -83,13 +92,17 @@ export default function BobaGardenScreen() {
   const [particles, setParticles] = useState<PopParticle[]>([]);
   const [toastText, setToastText] = useState<string | null>(null);
 
+  const [upgradeModalBuilding, setUpgradeModalBuilding] =
+    useState<UpgradeableBuildingType | null>(null);
+  const [animalModalType, setAnimalModalType] = useState<AnimalType | null>(
+    null
+  );
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [showProductionModal, setShowProductionModal] = useState(false);
   const [selectedMachineId, setSelectedMachineId] =
-    useState<MachineId>('bakery');
+    useState<MachineId>('feed_mill');
   const [showShopModal, setShowShopModal] = useState(false);
-  const [shopTab, setShopTab] = useState<ShopModalTab>('silo_barn');
-  const [viewingPartnerBoba, setViewingPartnerBoba] = useState(false);
+  const [shopTab, setShopTab] = useState<ShopModalTab>('roadside');
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -152,7 +165,7 @@ export default function BobaGardenScreen() {
     };
   }, []);
 
-  // Tick timer 1 detik untuk pertumbuhan tanaman & antrean mesin
+  // Tick timer 1 detik untuk timer plot, ternak, & mesin produksi
   useEffect(() => {
     const timer = setInterval(() => {
       setNowMs(Date.now());
@@ -160,13 +173,13 @@ export default function BobaGardenScreen() {
     return () => clearInterval(timer);
   }, []);
 
-  // Sinkronisasi Supabase Realtime untuk seluruh 6 tabel kebun
+  // Sinkronisasi Supabase Realtime untuk seluruh tabel kebun
   useEffect(() => {
     const coupleId = ctx?.couple.id;
     if (!coupleId) return;
 
     const channel = supabase
-      .channel(`hayday_garden_${coupleId}`)
+      .channel(`hayday_garden_v3_${coupleId}`)
       .on(
         'postgres_changes',
         {
@@ -212,7 +225,7 @@ export default function BobaGardenScreen() {
         {
           event: '*',
           schema: 'public',
-          table: 'garden_orders',
+          table: 'garden_animals',
           filter: `couple_id=eq.${coupleId}`,
         },
         () => void refreshGarden(coupleId)
@@ -222,7 +235,7 @@ export default function BobaGardenScreen() {
         {
           event: '*',
           schema: 'public',
-          table: 'garden_house_items',
+          table: 'garden_orders',
           filter: `couple_id=eq.${coupleId}`,
         },
         () => void refreshGarden(coupleId)
@@ -255,6 +268,13 @@ export default function BobaGardenScreen() {
       (acc, m) => acc + normalizeMachineState(m, nowMs).completed.length,
       0
     );
+  }, [bundle, nowMs]);
+
+  const readyAnimalTotal = useMemo(() => {
+    if (!bundle) return 0;
+    return bundle.animals.filter(
+      (a) => getAnimalLiveStatus(a, nowMs) === 'PRODUCT_READY'
+    ).length;
   }, [bundle, nowMs]);
 
   const readyOrderTotal = useMemo(() => {
@@ -290,9 +310,7 @@ export default function BobaGardenScreen() {
           `${seed.emoji} -🪙${seed.seedCost}`,
           '#3B9B54'
         );
-        showToast(
-          `🌱 Menanam ${planted.length} petak ${seed.name} (${seed.durationLabel})`
-        );
+        showToast(`🌱 Menanam ${planted.length}x ${seed.name} (${seed.durationLabel})`);
         await refreshGarden(ctx.couple.id);
       }
     } catch (err: unknown) {
@@ -325,11 +343,8 @@ export default function BobaGardenScreen() {
           `+${seed?.harvestYield ?? 2} ${seed?.emoji ?? '🌾'} · +${seed?.xpReward ?? 7}XP`,
           '#D9822B'
         );
-        const matNote = res.bonusMaterial
-          ? ` · Bonus ${res.bonusMaterial.emoji} ${res.bonusMaterial.name}!`
-          : '';
         showToast(
-          `🌾 Panen ${res.harvestedPlotIndices.length} petak (+${res.totalXp} XP) masuk ke Silo!${matNote}`
+          `🌾 Panen ${res.harvestedPlotIndices.length} petak (+${res.totalXp} XP) masuk ke Silo!`
         );
         await refreshGarden(ctx.couple.id);
       }
@@ -337,26 +352,6 @@ export default function BobaGardenScreen() {
       Alert.alert(
         'Panen Ladang',
         err instanceof Error ? err.message : 'Gagal memanen.'
-      );
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleWaterPlots = async (targetPlots: GardenPlotRow[]) => {
-    if (!ctx || !bundle || busyAction) return;
-    setBusyAction(true);
-    try {
-      const watered = await waterPlotsBatch(targetPlots);
-      if (watered.length > 0) {
-        spawnPlotParticles(watered, '💧 -25% Waktu!', '#2E8BC0');
-        showToast(`💧 Menyiram ${watered.length} petak (-25% sisa waktu tumbuh)`);
-        await refreshGarden(ctx.couple.id);
-      }
-    } catch (err: unknown) {
-      Alert.alert(
-        'Siram Tanaman',
-        err instanceof Error ? err.message : 'Belum bisa disiram.'
       );
     } finally {
       setBusyAction(false);
@@ -375,8 +370,6 @@ export default function BobaGardenScreen() {
 
     if (activeBrush.mode === 'HARVEST') {
       void handleHarvestPlots(matchedRows);
-    } else if (activeBrush.mode === 'WATER') {
-      void handleWaterPlots(matchedRows);
     }
   };
 
@@ -397,34 +390,31 @@ export default function BobaGardenScreen() {
   );
   const siloUsed = getSiloUsedCount(bundle.inventory);
   const barnUsed = getBarnUsedCount(bundle.inventory);
-
+  const siloCap = computeEffectiveSiloCapacity(bundle.state);
+  const barnCap = computeEffectiveBarnCapacity(bundle.state);
   const myName = ctx.me.display_name || 'Aku';
-  const partnerName = ctx.partner?.display_name || 'Pasangan';
-  const activeBobaOwnerId =
-    viewingPartnerBoba && ctx.partner ? ctx.partner.user_id : ctx.userId;
-  const activeBobaOutfit =
-    bundle.state.boba_outfits?.[activeBobaOwnerId] ?? {};
 
   return (
     <View style={styles.root}>
       <StatusBar style="dark" />
 
-      {/* === KANVAS PETA ISOMETRIK 2.5D PENUH === */}
+      {/* === KANVAS PETA ISOMETRIK HAY DAY === */}
       <IsometricGrid
         state={bundle.state}
         plots={bundle.plots}
         inventory={bundle.inventory}
         machines={bundle.machines}
         orders={bundle.orders}
+        animals={bundle.animals}
         unlockedPlotCount={unlockedPlots}
         selectedPlotIndex={selectedPlotIndex}
         activeBrush={activeBrush}
-        bobaOutfit={activeBobaOutfit}
-        bobaOwnerLabel={viewingPartnerBoba ? partnerName : myName}
         nowMs={nowMs}
         particles={particles}
         onTapPlot={(idx) => setSelectedPlotIndex(idx)}
         onBrushSweepPlots={handleBrushSweepPlots}
+        onOpenBuildingUpgrade={(b) => setUpgradeModalBuilding(b)}
+        onOpenAnimalPen={(t) => setAnimalModalType(t)}
         onOpenMachine={(mId) => {
           setSelectedMachineId(mId);
           setShowProductionModal(true);
@@ -436,7 +426,7 @@ export default function BobaGardenScreen() {
         }}
       />
 
-      {/* === TOP HUD HAY DAY (BACK, LEVEL & XP BAR LAMBAT, KOIN, SILO/BARN) === */}
+      {/* === TOP HUD HAY DAY === */}
       <View
         pointerEvents="box-none"
         style={[styles.topHud, { paddingTop: Math.max(insets.top, 10) }]}
@@ -445,7 +435,6 @@ export default function BobaGardenScreen() {
           <Ionicons name="arrow-back" size={20} color="#5B371D" />
         </Pressable>
 
-        {/* Level Star + Slow XP Bar */}
         <View style={styles.levelPill}>
           <View style={styles.starCircle}>
             <Text style={styles.starLevelNum}>{bundle.state.garden_level}</Text>
@@ -460,7 +449,6 @@ export default function BobaGardenScreen() {
           </View>
         </View>
 
-        {/* Koin Bersama */}
         <Pressable
           onPress={() => {
             setShopTab('roadside');
@@ -473,30 +461,36 @@ export default function BobaGardenScreen() {
         </Pressable>
       </View>
 
-      {/* Sub-HUD Kapasitas Silo & Barn + Toggle Boba */}
+      {/* Sub-HUD Kapasitas Silo & Barn + Rumah Level */}
       <View
         pointerEvents="box-none"
         style={[styles.subHudRow, { top: Math.max(insets.top, 10) + 50 }]}
       >
-        <Pressable
-          onPress={() => {
-            setShopTab('silo_barn');
-            setShowShopModal(true);
-          }}
-          style={styles.storageHudChip}
-        >
-          <Text style={styles.storageHudText}>
-            🌾 Silo {siloUsed}/{bundle.state.silo_capacity ?? 50} · 🏚️ Barn{' '}
-            {barnUsed}/{bundle.state.barn_capacity ?? 50}
-          </Text>
-        </Pressable>
+        <View style={styles.storageRowChips}>
+          <Pressable
+            onPress={() => setUpgradeModalBuilding('SILO')}
+            style={styles.storageHudChip}
+          >
+            <Text style={styles.storageHudText}>
+              🌾 Silo {siloUsed}/{siloCap}
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setUpgradeModalBuilding('BARN')}
+            style={styles.storageHudChip}
+          >
+            <Text style={styles.storageHudText}>
+              🏚️ Barn {barnUsed}/{barnCap}
+            </Text>
+          </Pressable>
+        </View>
 
         <Pressable
-          onPress={() => setViewingPartnerBoba((v) => !v)}
-          style={styles.bobaToggleChip}
+          onPress={() => setUpgradeModalBuilding('HOUSE')}
+          style={styles.houseHudChip}
         >
-          <Text style={styles.bobaToggleText}>
-            🐻 {viewingPartnerBoba ? partnerName : myName} ⇄
+          <Text style={styles.houseHudText}>
+            🏡 Rumah Lv.{bundle.state.house_level}
           </Text>
         </Pressable>
       </View>
@@ -505,13 +499,13 @@ export default function BobaGardenScreen() {
       {toastText ? (
         <View
           pointerEvents="none"
-          style={[styles.toastBanner, { top: Math.max(insets.top, 10) + 88 }]}
+          style={[styles.toastBanner, { top: Math.max(insets.top, 10) + 86 }]}
         >
           <Text style={styles.toastText}>{toastText}</Text>
         </View>
       ) : null}
 
-      {/* === FLOATING RADIAL/ARC BUBBLE MENU TANAM / SABIT / SIRAM === */}
+      {/* === BUBBLE MENU BENIH & SABIT === */}
       <PlantMenuBubble
         selectedPlotIndex={selectedPlotIndex}
         selectedPlot={selectedPlot}
@@ -524,11 +518,6 @@ export default function BobaGardenScreen() {
           setActiveBrush({ mode: 'PLANT', seed });
           void handlePlantPlots([plotIndex], seed);
         }}
-        onWaterSingleAndActivateBrush={(plot) => {
-          setSelectedPlotIndex(null);
-          setActiveBrush({ mode: 'WATER' });
-          void handleWaterPlots([plot]);
-        }}
         onHarvestSingleAndActivateBrush={(plot) => {
           setSelectedPlotIndex(null);
           setActiveBrush({ mode: 'HARVEST' });
@@ -538,7 +527,7 @@ export default function BobaGardenScreen() {
         onClosePlotBubble={() => setSelectedPlotIndex(null)}
       />
 
-      {/* === DOCK TOOLBAR BAWAH (ALAT GESER & AKSES CEPAT BANGUNAN) === */}
+      {/* === DOCK TOOLBAR BAWAH MURNI HAY DAY === */}
       <View
         style={[
           styles.bottomDockWrap,
@@ -563,23 +552,28 @@ export default function BobaGardenScreen() {
             ]}
           >
             <Text style={styles.dockEmoji}>🌾</Text>
-            <Text style={styles.dockLabel}>Sabit Geser</Text>
+            <Text style={styles.dockLabel}>Sabit</Text>
           </Pressable>
 
           <Pressable
-            onPress={() => {
-              setSelectedPlotIndex(null);
-              setActiveBrush((prev) =>
-                prev?.mode === 'WATER' ? null : { mode: 'WATER' }
-              );
-            }}
-            style={[
-              styles.dockBtn,
-              activeBrush?.mode === 'WATER' && styles.dockBtnActive,
-            ]}
+            onPress={() => setAnimalModalType('CHICKEN')}
+            style={styles.dockBtn}
           >
-            <Text style={styles.dockEmoji}>💧</Text>
-            <Text style={styles.dockLabel}>Siram -25%</Text>
+            {readyAnimalTotal > 0 ? (
+              <View style={[styles.dockBadge, { backgroundColor: '#2E9E4F' }]}>
+                <Text style={styles.dockBadgeText}>{readyAnimalTotal}</Text>
+              </View>
+            ) : null}
+            <Text style={styles.dockEmoji}>🐔</Text>
+            <Text style={styles.dockLabel}>Ayam</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => setAnimalModalType('COW')}
+            style={styles.dockBtn}
+          >
+            <Text style={styles.dockEmoji}>🐄</Text>
+            <Text style={styles.dockLabel}>Sapi</Text>
           </Pressable>
 
           <Pressable
@@ -591,7 +585,7 @@ export default function BobaGardenScreen() {
                 <Text style={styles.dockBadgeText}>{readyMachineTotal}</Text>
               </View>
             ) : null}
-            <Text style={styles.dockEmoji}>🥖</Text>
+            <Text style={styles.dockEmoji}>⚙️</Text>
             <Text style={styles.dockLabel}>Mesin</Text>
           </Pressable>
 
@@ -627,21 +621,124 @@ export default function BobaGardenScreen() {
             style={styles.dockBtn}
           >
             <Text style={styles.dockEmoji}>🐻</Text>
-            <Text style={styles.dockLabel}>Baju Boba</Text>
-          </Pressable>
-
-          <Pressable
-            onPress={() => {
-              setShopTab('house');
-              setShowShopModal(true);
-            }}
-            style={styles.dockBtn}
-          >
-            <Text style={styles.dockEmoji}>🏡</Text>
-            <Text style={styles.dockLabel}>Rumah</Text>
+            <Text style={styles.dockLabel}>Boba</Text>
           </Pressable>
         </ScrollView>
       </View>
+
+      {/* === MODAL UPGRADE BANGUNAN (RUMAH Lv 1-10, BARN Lv 1-5, SILO Lv 1-5) === */}
+      <BuildingUpgradeModal
+        visible={upgradeModalBuilding !== null}
+        building={upgradeModalBuilding}
+        state={bundle.state}
+        inventory={bundle.inventory}
+        busy={busyAction}
+        onUpgrade={async (b) => {
+          setBusyAction(true);
+          try {
+            const res = await upgradeFarmBuilding({
+              currentState: bundle.state,
+              building: b,
+            });
+            showToast(`🎉 Upgrade berhasil ke Lv.${res.newLevel}: ${res.newTitle}!`);
+            await refreshGarden(ctx.couple.id);
+          } catch (err: unknown) {
+            Alert.alert(
+              'Upgrade Bangunan',
+              err instanceof Error ? err.message : 'Gagal upgrade bangunan.'
+            );
+          } finally {
+            setBusyAction(false);
+          }
+        }}
+        onClose={() => setUpgradeModalBuilding(null)}
+      />
+
+      {/* === MODAL KANDANG AYAM & SAPI === */}
+      <AnimalPenModal
+        visible={animalModalType !== null}
+        animalType={animalModalType}
+        animals={bundle.animals}
+        state={bundle.state}
+        inventory={bundle.inventory}
+        nowMs={nowMs}
+        busy={busyAction}
+        onBuyAnimal={async (type) => {
+          setBusyAction(true);
+          try {
+            await buyFarmAnimal({
+              currentState: bundle.state,
+              existingAnimals: bundle.animals,
+              animalType: type,
+            });
+            showToast(
+              type === 'CHICKEN'
+                ? '🐣 Anak Ayam baru masuk kandang!'
+                : '🐮 Anak Sapi baru masuk kandang!'
+            );
+            await refreshGarden(ctx.couple.id);
+          } catch (err: unknown) {
+            Alert.alert(
+              'Beli Ternak',
+              err instanceof Error ? err.message : 'Gagal membeli ternak.'
+            );
+          } finally {
+            setBusyAction(false);
+          }
+        }}
+        onFeedAnimal={async (animal: GardenAnimalRow) => {
+          setBusyAction(true);
+          try {
+            const res = await feedFarmAnimal({
+              animal,
+              currentState: bundle.state,
+              inventory: bundle.inventory,
+            });
+            showToast(
+              res.grewToAdult
+                ? '🎉 Sudah 3x diberi pakan — tumbuh jadi Dewasa & mulai berproduksi!'
+                : animal.stage === 'BABY'
+                  ? `🥣 Pakan diberikan (${res.nextFeedCount}/3 menuju Dewasa)`
+                  : '🥣 Pakan diberikan! Sedang menghasilkan produk ternak...'
+            );
+            await refreshGarden(ctx.couple.id);
+          } catch (err: unknown) {
+            Alert.alert(
+              'Beri Pakan',
+              err instanceof Error ? err.message : 'Gagal memberi pakan.'
+            );
+          } finally {
+            setBusyAction(false);
+          }
+        }}
+        onCollectAnimal={async (animal: GardenAnimalRow) => {
+          setBusyAction(true);
+          try {
+            const res = await collectAnimalProduct({
+              animal,
+              currentState: bundle.state,
+              inventory: bundle.inventory,
+            });
+            showToast(
+              `✨ +${res.qty} ${res.productName} disimpan ke Barn (+${res.earnedXp} XP)`
+            );
+            await refreshGarden(ctx.couple.id);
+          } catch (err: unknown) {
+            Alert.alert(
+              'Hasil Ternak',
+              err instanceof Error ? err.message : 'Gagal mengambil hasil ternak.'
+            );
+          } finally {
+            setBusyAction(false);
+          }
+        }}
+        onJumpToFeedMill={() => {
+          setAnimalModalType(null);
+          setSelectedMachineId('feed_mill');
+          setShowProductionModal(true);
+        }}
+        onClose={() => setAnimalModalType(null)}
+      />
 
       {/* === MODAL PAPAN PESANAN & TRUK === */}
       <OrderBoardModal
@@ -677,6 +774,7 @@ export default function BobaGardenScreen() {
             await trashAndRefreshOrder({
               order,
               gardenLevel: bundle.state.garden_level,
+              houseLevel: bundle.state.house_level,
             });
             await refreshGarden(ctx.couple.id);
           } catch (err: unknown) {
@@ -691,7 +789,7 @@ export default function BobaGardenScreen() {
         onClose={() => setShowOrderModal(false)}
       />
 
-      {/* === MODAL BANGUNAN PRODUKSI === */}
+      {/* === MODAL MESIN PRODUKSI (FEED MILL, DAIRY, SUGAR MILL, BAKERY) === */}
       <ProductionModal
         visible={showProductionModal}
         selectedMachineId={selectedMachineId}
@@ -772,40 +870,15 @@ export default function BobaGardenScreen() {
         onClose={() => setShowProductionModal(false)}
       />
 
-      {/* === MODAL SILO/BARN, KIOS JALAN, BAJU BOBA, & RUMAH BERSAMA === */}
+      {/* === MODAL KIOS TEPI JALAN & KOSTUM BOBA BERSAMA === */}
       <ShopModal
         visible={showShopModal}
         activeTab={shopTab}
         onChangeTab={setShopTab}
         state={bundle.state}
         inventory={bundle.inventory}
-        houseItems={bundle.houseItems}
         myUserId={ctx.userId}
-        myName={myName}
-        partnerUserId={ctx.partner?.user_id ?? null}
-        partnerName={partnerName}
-        viewingPartnerBoba={viewingPartnerBoba}
-        onToggleViewingPartnerBoba={setViewingPartnerBoba}
         busy={busyAction}
-        onUpgradeStorage={async (target) => {
-          setBusyAction(true);
-          try {
-            const nextCap = await upgradeStorageCapacity({
-              currentState: bundle.state,
-              inventory: bundle.inventory,
-              target,
-            });
-            showToast(`🎉 Kapasitas ${target} naik menjadi ${nextCap}!`);
-            await refreshGarden(ctx.couple.id);
-          } catch (err: unknown) {
-            Alert.alert(
-              `Upgrade ${target}`,
-              err instanceof Error ? err.message : 'Gagal upgrade kapasitas.'
-            );
-          } finally {
-            setBusyAction(false);
-          }
-        }}
         onListRoadside={async (itemType, itemId, qty, price) => {
           setBusyAction(true);
           try {
@@ -853,62 +926,37 @@ export default function BobaGardenScreen() {
             setBusyAction(false);
           }
         }}
-        onBuyOutfitOrFurniture={async (itemType, itemId, price) => {
+        onBuyBobaOutfit={async (outfit: BobaOutfitCatalogItem) => {
           setBusyAction(true);
           try {
-            await buyGardenShopItem({
-              coupleId: ctx.couple.id,
-              currentCoins: bundle.state.coins,
-              itemType,
-              itemId,
-              price,
-            });
-            showToast('🛍️ Item baru berhasil dibeli!');
-            await refreshGarden(ctx.couple.id);
-          } catch (err: unknown) {
-            Alert.alert(
-              'Toko Kebun',
-              err instanceof Error ? err.message : 'Gagal membeli item.'
-            );
-          } finally {
-            setBusyAction(false);
-          }
-        }}
-        onEquipOutfit={async (slot: OutfitSlot, itemId: string | null) => {
-          setBusyAction(true);
-          try {
-            await equipBobaOutfitItem({
+            await buySharedBobaOutfit({
               currentState: bundle.state,
-              userId: ctx.userId,
-              slot,
-              itemId,
+              outfit,
             });
-            setViewingPartnerBoba(false);
+            showToast(`🐻 Boba sekarang memakai ${outfit.name}!`);
             await refreshGarden(ctx.couple.id);
           } catch (err: unknown) {
             Alert.alert(
-              'Pakaian Boba',
-              err instanceof Error ? err.message : 'Gagal mengganti pakaian.'
+              'Kostum Boba',
+              err instanceof Error ? err.message : 'Gagal membeli kostum.'
             );
           } finally {
             setBusyAction(false);
           }
         }}
-        onPlaceFurniture={async (slotIndex, furnitureId) => {
+        onEquipBobaOutfit={async (outfitId: string) => {
           setBusyAction(true);
           try {
-            await placeFurnitureInHouse({
+            await equipSharedBobaOutfit({
               coupleId: ctx.couple.id,
-              slotIndex,
-              furnitureId,
-              placedBy: ctx.userId,
+              outfitId,
             });
-            showToast('🏡 Dekorasi rumah bersama diperbarui!');
+            showToast('🐻 Pakaian Boba bersama diperbarui!');
             await refreshGarden(ctx.couple.id);
           } catch (err: unknown) {
             Alert.alert(
-              'Rumah Bersama',
-              err instanceof Error ? err.message : 'Gagal menata perabot.'
+              'Kostum Boba',
+              err instanceof Error ? err.message : 'Gagal mengganti pakaian.'
             );
           } finally {
             setBusyAction(false);
@@ -945,7 +993,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    zIndex: 70,
+    zIndex: 1300,
   },
   backBtn: {
     width: 38,
@@ -1030,11 +1078,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    zIndex: 68,
+    zIndex: 1280,
+  },
+  storageRowChips: {
+    flexDirection: 'row',
+    gap: 6,
   },
   storageHudChip: {
-    backgroundColor: 'rgba(67, 40, 22, 0.84)',
-    paddingHorizontal: 11,
+    backgroundColor: 'rgba(62, 37, 19, 0.86)',
+    paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 99,
     borderWidth: 1,
@@ -1045,15 +1097,15 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#FFF9EC',
   },
-  bobaToggleChip: {
-    backgroundColor: 'rgba(225, 91, 120, 0.92)',
+  houseHudChip: {
+    backgroundColor: 'rgba(217, 119, 69, 0.94)',
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 99,
     borderWidth: 1,
-    borderColor: '#FFD6DF',
+    borderColor: '#FFE0C2',
   },
-  bobaToggleText: {
+  houseHudText: {
     fontSize: 10.5,
     fontWeight: '800',
     color: '#FFFFFF',
@@ -1067,7 +1119,7 @@ const styles = StyleSheet.create({
     borderRadius: 99,
     borderWidth: 1.5,
     borderColor: '#F3C677',
-    zIndex: 75,
+    zIndex: 1400,
   },
   toastText: {
     fontSize: 11.5,
@@ -1080,11 +1132,11 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     alignItems: 'center',
-    zIndex: 62,
+    zIndex: 1150,
   },
   bottomDock: {
     flexDirection: 'row',
-    gap: 8,
+    gap: 7,
     paddingHorizontal: 12,
     paddingVertical: 8,
     backgroundColor: 'rgba(255, 248, 234, 0.95)',
@@ -1094,11 +1146,11 @@ const styles = StyleSheet.create({
     marginHorizontal: 10,
   },
   dockBtn: {
-    minWidth: 58,
+    minWidth: 54,
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 5,
-    paddingHorizontal: 7,
+    paddingHorizontal: 6,
     borderRadius: 14,
     backgroundColor: '#FFFDF7',
     borderWidth: 1,
@@ -1110,7 +1162,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
   },
   dockEmoji: {
-    fontSize: 19,
+    fontSize: 18,
   },
   dockLabel: {
     fontSize: 9.5,

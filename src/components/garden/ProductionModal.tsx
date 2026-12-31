@@ -9,6 +9,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import { MACHINE_SPRITES } from './gardenSprites';
 import {
   MACHINES_CATALOG,
   RECIPES_CATALOG,
@@ -32,18 +33,20 @@ interface ProductionModalProps {
   nowMs: number;
   busyAction: boolean;
   onSelectMachine: (id: MachineId) => void;
-  onEnqueueRecipe: (machine: GardenMachineRow, recipe: ProductRecipeConfig) => void;
+  onEnqueueRecipe: (
+    machine: GardenMachineRow,
+    recipe: ProductRecipeConfig
+  ) => void;
   onCollectCompleted: (machine: GardenMachineRow) => void;
   onExpandSlot: (machine: GardenMachineRow) => void;
   onClose: () => void;
 }
 
-function formatSec(sec: number): string {
-  if (sec <= 0) return 'Selesai';
+function formatClock(sec: number): string {
+  if (sec <= 0) return '00:00';
   const m = Math.floor(sec / 60);
   const s = sec % 60;
-  if (m > 0) return `${m}m ${s}d`;
-  return `${s}d`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export function ProductionModal({
@@ -85,22 +88,11 @@ export function ProductionModal({
         <View style={styles.sheet}>
           <View style={styles.header}>
             <View style={styles.headerLeft}>
-              {machineCfg.id === 'bakery' ? (
-                <Image
-                  source={require('../../../assets/garden/bakery.png')}
-                  style={styles.bakeryImg}
-                  resizeMode="contain"
-                />
-              ) : (
-                <View
-                  style={[
-                    styles.machineEmojiBadge,
-                    { backgroundColor: machineCfg.accentColor },
-                  ]}
-                >
-                  <Text style={styles.machineEmojiText}>{machineCfg.emoji}</Text>
-                </View>
-              )}
+              <Image
+                source={MACHINE_SPRITES[machineCfg.id]}
+                style={styles.machineImg}
+                resizeMode="contain"
+              />
               <View style={{ flex: 1 }}>
                 <Text style={styles.title}>{machineCfg.name}</Text>
                 <Text style={styles.subtitle}>{machineCfg.description}</Text>
@@ -111,7 +103,7 @@ export function ProductionModal({
             </Pressable>
           </View>
 
-          {/* Tab Pilihan Mesin */}
+          {/* Tab Pilihan 4 Mesin Produksi */}
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -141,7 +133,7 @@ export function ProductionModal({
                       active && styles.tabLabelActive,
                     ]}
                   >
-                    {m.name.split(' ')[0]}
+                    {m.shortName}
                     {locked ? ` (Lv.${m.unlockLevel})` : ''}
                   </Text>
                   {mNorm.completed.length > 0 ? (
@@ -163,7 +155,7 @@ export function ProductionModal({
                 Terbuka di Level Kebun {machineCfg.unlockLevel}
               </Text>
               <Text style={styles.lockedDesc}>
-                Terus panen & kirim pesanan truk bersama pasangan untuk menaikkan
+                Panen tanaman, urus ternak, & kirim pesanan truk untuk menaikkan
                 level kebun!
               </Text>
             </View>
@@ -177,15 +169,22 @@ export function ProductionModal({
                 <View style={styles.completedTray}>
                   <View style={styles.completedInfo}>
                     <Text style={styles.completedTitle}>
-                      ✨ {norm.completed.length} Produk Matang Siap Diambil!
+                      ✨ Produk Matang Siap Disimpan ke Barn!
                     </Text>
                     <View style={styles.completedIcons}>
                       {norm.completed.map((item) => {
                         const rec = getRecipeById(item.recipeId);
                         return (
-                          <Text key={item.jobId} style={styles.completedEmoji}>
-                            {rec?.emoji ?? '🍞'}
-                          </Text>
+                          <View key={item.jobId} style={styles.doneItemPill}>
+                            <Text style={styles.completedEmoji}>
+                              {rec?.emoji ?? '🍞'}
+                            </Text>
+                            {(item.outputQty ?? 1) > 1 ? (
+                              <Text style={styles.doneQtyText}>
+                                x{item.outputQty}
+                              </Text>
+                            ) : null}
+                          </View>
                         );
                       })}
                     </View>
@@ -195,7 +194,7 @@ export function ProductionModal({
                     onPress={() => onCollectCompleted(machineRow)}
                     style={styles.collectBtn}
                   >
-                    <Text style={styles.collectBtnText}>Simpan ke Barn</Text>
+                    <Text style={styles.collectBtnText}>Ambil Semua</Text>
                   </Pressable>
                 </View>
               ) : null}
@@ -253,11 +252,14 @@ export function ProductionModal({
                             <>
                               <Text style={styles.slotEmoji}>{rec.emoji}</Text>
                               <Text style={styles.slotName} numberOfLines={1}>
+                                {rec.outputQty > 1
+                                  ? `${rec.outputQty}x `
+                                  : ''}
                                 {rec.name}
                               </Text>
                               <Text style={styles.slotTimer}>
                                 {idx === 0
-                                  ? `⏳ ${formatSec(remSec)}`
+                                  ? `⏳ ${formatClock(remSec)}`
                                   : `Antre #${idx + 1}`}
                               </Text>
                             </>
@@ -279,7 +281,7 @@ export function ProductionModal({
               </View>
 
               {/* Daftar Resep */}
-              <Text style={styles.sectionLabel}>Pilih Resep Olahan</Text>
+              <Text style={styles.sectionLabel}>Pilih Resep Produksi</Text>
               <View style={styles.recipeList}>
                 {recipes.map((recipe) => {
                   const recLocked = gardenLevel < recipe.unlockLevel;
@@ -299,11 +301,21 @@ export function ProductionModal({
                     >
                       <View style={styles.recipeIconBox}>
                         <Text style={styles.recipeEmoji}>{recipe.emoji}</Text>
+                        {recipe.outputQty > 1 ? (
+                          <Text style={styles.outputQtyBadge}>
+                            x{recipe.outputQty}
+                          </Text>
+                        ) : null}
                       </View>
 
                       <View style={styles.recipeCenter}>
                         <View style={styles.recipeTitleRow}>
-                          <Text style={styles.recipeName}>{recipe.name}</Text>
+                          <Text style={styles.recipeName}>
+                            {recipe.name}
+                            {recipe.outputQty > 1
+                              ? ` (${recipe.outputQty}x)`
+                              : ''}
+                          </Text>
                           <Text style={styles.recipeMeta}>
                             ⏱️ {recipe.durationLabel} · 🪙{recipe.sellPrice} · ⭐+
                             {recipe.xpReward}
@@ -331,7 +343,8 @@ export function ProductionModal({
                                 ]}
                               >
                                 <Text style={styles.ingText}>
-                                  {meta.emoji} {owned}/{ing.quantity}
+                                  {meta.emoji} {meta.name} {owned}/
+                                  {ing.quantity}
                                 </Text>
                               </View>
                             );
@@ -359,7 +372,7 @@ export function ProductionModal({
                           {recLocked
                             ? `Lv.${recipe.unlockLevel}`
                             : hasAllIngredients
-                              ? 'Olahan +'
+                              ? 'Olah +'
                               : 'Kurang'}
                         </Text>
                       </Pressable>
@@ -402,22 +415,12 @@ const styles = StyleSheet.create({
     gap: 10,
     flex: 1,
   },
-  bakeryImg: {
-    width: 48,
-    height: 48,
-  },
-  machineEmojiBadge: {
-    width: 46,
-    height: 46,
-    borderRadius: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  machineEmojiText: {
-    fontSize: 24,
+  machineImg: {
+    width: 54,
+    height: 54,
   },
   title: {
-    fontSize: 17,
+    fontSize: 16.5,
     fontWeight: '900',
     color: '#4F311C',
   },
@@ -457,7 +460,7 @@ const styles = StyleSheet.create({
     opacity: 0.6,
   },
   tabEmoji: {
-    fontSize: 16,
+    fontSize: 15,
   },
   tabLabel: {
     fontSize: 12,
@@ -525,15 +528,29 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '800',
     color: '#1E6B31',
-    marginBottom: 4,
+    marginBottom: 6,
   },
   completedIcons: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
   },
+  doneItemPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 10,
+    gap: 2,
+  },
   completedEmoji: {
-    fontSize: 22,
+    fontSize: 20,
+  },
+  doneQtyText: {
+    fontSize: 11,
+    fontWeight: '900',
+    color: '#1E6B31',
   },
   collectBtn: {
     backgroundColor: '#2E9E4F',
@@ -580,7 +597,7 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   queueSlotBox: {
-    width: 92,
+    width: 94,
     height: 82,
     borderRadius: 14,
     borderWidth: 1.5,
@@ -607,7 +624,7 @@ const styles = StyleSheet.create({
   },
   slotTimer: {
     fontSize: 10,
-    fontWeight: '800',
+    fontWeight: '900',
     color: '#C2641E',
     marginTop: 2,
   },
@@ -634,8 +651,8 @@ const styles = StyleSheet.create({
     opacity: 0.55,
   },
   recipeIconBox: {
-    width: 46,
-    height: 46,
+    width: 48,
+    height: 48,
     borderRadius: 14,
     backgroundColor: '#FFF4E0',
     alignItems: 'center',
@@ -643,6 +660,14 @@ const styles = StyleSheet.create({
   },
   recipeEmoji: {
     fontSize: 25,
+  },
+  outputQtyBadge: {
+    position: 'absolute',
+    bottom: 2,
+    right: 3,
+    fontSize: 9.5,
+    fontWeight: '900',
+    color: '#B85A1E',
   },
   recipeCenter: {
     flex: 1,
@@ -664,10 +689,10 @@ const styles = StyleSheet.create({
   ingRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 6,
+    gap: 5,
   },
   ingPill: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 3,
     borderRadius: 8,
   },
@@ -678,7 +703,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#FCEEE9',
   },
   ingText: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: '800',
     color: '#4B2F1B',
   },

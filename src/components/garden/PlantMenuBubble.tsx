@@ -1,7 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
 import {
-  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,7 +9,6 @@ import {
 } from 'react-native';
 import {
   SEEDS_CATALOG,
-  WATER_COOLDOWN_MS,
   getSeedById,
   type GardenPlotRow,
   type SeedConfig,
@@ -19,7 +17,6 @@ import {
 export type ActiveFarmBrush =
   | { mode: 'PLANT'; seed: SeedConfig }
   | { mode: 'HARVEST' }
-  | { mode: 'WATER' }
   | null;
 
 interface PlantMenuBubbleProps {
@@ -30,21 +27,17 @@ interface PlantMenuBubbleProps {
   nowMs: number;
   activeBrush: ActiveFarmBrush;
   onPlantSingleAndActivateBrush: (plotIndex: number, seed: SeedConfig) => void;
-  onWaterSingleAndActivateBrush: (plot: GardenPlotRow) => void;
   onHarvestSingleAndActivateBrush: (plot: GardenPlotRow) => void;
   onSelectBrush: (brush: ActiveFarmBrush) => void;
   onClosePlotBubble: () => void;
 }
 
-function formatRemaining(ms: number): string {
-  if (ms <= 0) return 'Siap Panen!';
+function formatClock(ms: number): string {
+  if (ms <= 0) return '00:00';
   const totalSec = Math.ceil(ms / 1000);
-  const hrs = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
+  const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
-  if (hrs > 0) return `${hrs}j ${mins}m`;
-  if (mins > 0) return `${mins}m ${secs}d`;
-  return `${secs}d`;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export function PlantMenuBubble({
@@ -55,7 +48,6 @@ export function PlantMenuBubble({
   nowMs,
   activeBrush,
   onPlantSingleAndActivateBrush,
-  onWaterSingleAndActivateBrush,
   onHarvestSingleAndActivateBrush,
   onSelectBrush,
   onClosePlotBubble,
@@ -63,16 +55,12 @@ export function PlantMenuBubble({
   if (activeBrush) {
     const label =
       activeBrush.mode === 'PLANT'
-        ? `${activeBrush.seed.emoji} Mode Tanam Massal (${activeBrush.seed.name}) — Geser jari melewati plot kosong!`
-        : activeBrush.mode === 'HARVEST'
-          ? '镰 Mode Sabit Panen — Geser jari melewati tanaman matang!'
-          : '💧 Mode Siram (-25% Waktu) — Geser jari melewati tanaman tumbuh!';
+        ? `${activeBrush.seed.emoji} Tanam ${activeBrush.seed.name} — Geser jari melewati petak tanah!`
+        : '🌾 Sabit Panen Aktif — Geser jari melewati tanaman matang!';
 
     return (
       <View style={styles.brushBanner}>
-        <View style={styles.brushTextWrap}>
-          <Text style={styles.brushTitle}>{label}</Text>
-        </View>
+        <Text style={styles.brushTitle}>{label}</Text>
         <Pressable
           onPress={() => onSelectBrush(null)}
           style={styles.brushDoneBtn}
@@ -93,26 +81,16 @@ export function PlantMenuBubble({
   const remMs = readyMs - nowMs;
   const isReady = Boolean(plantedSeed && remMs <= 0);
 
-  const waterWaitMin =
-    selectedPlot?.last_watered_at &&
-    nowMs - new Date(selectedPlot.last_watered_at).getTime() < WATER_COOLDOWN_MS
-      ? Math.ceil(
-          (WATER_COOLDOWN_MS -
-            (nowMs - new Date(selectedPlot.last_watered_at).getTime())) /
-            60_000
-        )
-      : 0;
-
   return (
     <View style={styles.floatingContainer}>
       <View style={styles.bubbleCard}>
         <View style={styles.bubbleHeader}>
           <Text style={styles.bubbleTitle}>
             {!plantedSeed
-              ? `🌱 Plot #${selectedPlotIndex + 1} — Pilih Benih (Tap / Geser)`
-              : `${plantedSeed.emoji} ${plantedSeed.name} (Plot #${selectedPlotIndex + 1})`}
+              ? '🌱 Pilih Benih (Tap / Geser ke Petak)'
+              : `${plantedSeed.emoji} ${plantedSeed.name}`}
           </Text>
-          <Pressable onPress={onClosePlotBubble} hitSlop={10}>
+          <Pressable onPress={onClosePlotBubble} hitSlop={12}>
             <Ionicons name="close-circle" size={22} color="#7C5841" />
           </Pressable>
         </View>
@@ -160,50 +138,31 @@ export function PlantMenuBubble({
             })}
           </ScrollView>
         ) : isReady && selectedPlot ? (
-          <View style={styles.actionRow}>
-            <Pressable
-              onPress={() => onHarvestSingleAndActivateBrush(selectedPlot)}
-              style={styles.harvestBtn}
-            >
-              <Text style={styles.sickleIcon}>🌾</Text>
-              <View>
-                <Text style={styles.harvestBtnTitle}>
-                  Panen ke Silo (+{plantedSeed.harvestYield} {plantedSeed.name})
-                </Text>
-                <Text style={styles.harvestBtnSub}>
-                  +{plantedSeed.xpReward} XP · Aktifkan Sabit Geser
-                </Text>
-              </View>
-            </Pressable>
-          </View>
-        ) : selectedPlot ? (
-          <View style={styles.actionRow}>
-            <View style={styles.timerChip}>
-              <Ionicons name="time-outline" size={18} color="#7A4D2B" />
-              <Text style={styles.timerText}>{formatRemaining(remMs)}</Text>
-            </View>
-
-            <Pressable
-              disabled={waterWaitMin > 0}
-              onPress={() => onWaterSingleAndActivateBrush(selectedPlot)}
-              style={[
-                styles.waterBtn,
-                waterWaitMin > 0 && styles.waterBtnDisabled,
-              ]}
-            >
-              <Image
-                source={require('../../../assets/garden/watering_can.png')}
-                style={styles.wateringCanIcon}
-                resizeMode="contain"
-              />
-              <Text style={styles.waterBtnText}>
-                {waterWaitMin > 0
-                  ? `Cooldown ${waterWaitMin}m`
-                  : 'Siram (-25% Waktu)'}
+          <Pressable
+            onPress={() => onHarvestSingleAndActivateBrush(selectedPlot)}
+            style={styles.harvestBtn}
+          >
+            <Text style={styles.sickleIcon}>🌾</Text>
+            <View>
+              <Text style={styles.harvestBtnTitle}>
+                Panen ke Silo (+{plantedSeed.harvestYield} {plantedSeed.name})
               </Text>
-            </Pressable>
+              <Text style={styles.harvestBtnSub}>
+                +{plantedSeed.xpReward} XP · Geser Sabit ke Petak Lain
+              </Text>
+            </View>
+          </Pressable>
+        ) : (
+          <View style={styles.growingInfoRow}>
+            <Ionicons name="time-outline" size={20} color="#7A4D2B" />
+            <Text style={styles.growingTimerText}>
+              Matang dalam {formatClock(remMs)}
+            </Text>
+            <Text style={styles.growingYieldTag}>
+              Hasil: +{plantedSeed.harvestYield} {plantedSeed.emoji}
+            </Text>
           </View>
-        ) : null}
+        )}
       </View>
     </View>
   );
@@ -212,11 +171,11 @@ export function PlantMenuBubble({
 const styles = StyleSheet.create({
   floatingContainer: {
     position: 'absolute',
-    bottom: 92,
+    bottom: 88,
     left: 12,
     right: 12,
     alignItems: 'center',
-    zIndex: 60,
+    zIndex: 1200,
   },
   bubbleCard: {
     width: '100%',
@@ -241,18 +200,17 @@ const styles = StyleSheet.create({
   },
   bubbleTitle: {
     fontSize: 13,
-    fontWeight: '800',
+    fontWeight: '900',
     color: '#5B371D',
     flex: 1,
     marginRight: 8,
   },
   seedArcRow: {
-    gap: 10,
+    gap: 9,
     paddingHorizontal: 2,
-    paddingBottom: 2,
   },
   seedOrb: {
-    width: 76,
+    width: 74,
     alignItems: 'center',
     backgroundColor: '#FFFDF7',
     borderRadius: 16,
@@ -262,16 +220,16 @@ const styles = StyleSheet.create({
     borderColor: '#ECD3B3',
   },
   seedOrbLocked: {
-    opacity: 0.5,
+    opacity: 0.48,
     backgroundColor: '#EFE9E1',
   },
   seedOrbDim: {
     opacity: 0.72,
   },
   seedCircle: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     borderWidth: 2,
     backgroundColor: '#FFF5DC',
     alignItems: 'center',
@@ -279,7 +237,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   seedEmoji: {
-    fontSize: 22,
+    fontSize: 21,
   },
   seedName: {
     fontSize: 11,
@@ -292,50 +250,28 @@ const styles = StyleSheet.create({
     color: '#8C623E',
     marginTop: 1,
   },
-  actionRow: {
+  growingInfoRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-  },
-  timerChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#F6E7CE',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    justifyContent: 'space-between',
+    backgroundColor: '#F6E8D0',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
     borderRadius: 14,
+    gap: 8,
   },
-  timerText: {
+  growingTimerText: {
+    flex: 1,
     fontSize: 13,
     fontWeight: '800',
     color: '#5B371D',
   },
-  waterBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: '#2E8BC0',
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    borderRadius: 14,
-  },
-  waterBtnDisabled: {
-    backgroundColor: '#9BB8C9',
-  },
-  wateringCanIcon: {
-    width: 24,
-    height: 24,
-  },
-  waterBtnText: {
-    fontSize: 12.5,
+  growingYieldTag: {
+    fontSize: 12,
     fontWeight: '800',
-    color: '#FFFFFF',
+    color: '#2E7D32',
   },
   harvestBtn: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -350,7 +286,7 @@ const styles = StyleSheet.create({
   },
   harvestBtnTitle: {
     fontSize: 13.5,
-    fontWeight: '800',
+    fontWeight: '900',
     color: '#FFFFFF',
   },
   harvestBtnSub: {
@@ -360,29 +296,26 @@ const styles = StyleSheet.create({
   },
   brushBanner: {
     position: 'absolute',
-    bottom: 92,
+    bottom: 88,
     left: 14,
     right: 14,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: 'rgba(71, 43, 22, 0.94)',
+    backgroundColor: 'rgba(65, 39, 20, 0.94)',
     borderWidth: 2,
     borderColor: '#F3C677',
     borderRadius: 18,
     paddingVertical: 10,
     paddingHorizontal: 14,
-    zIndex: 65,
+    zIndex: 1200,
     gap: 10,
   },
-  brushTextWrap: {
-    flex: 1,
-  },
   brushTitle: {
+    flex: 1,
     fontSize: 12,
     fontWeight: '800',
     color: '#FFF9EC',
-    lineHeight: 16,
   },
   brushDoneBtn: {
     flexDirection: 'row',

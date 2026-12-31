@@ -400,16 +400,19 @@ $$;
 revoke execute on function public.ensure_couple_membership(text) from public, anon;
 grant execute on function public.ensure_couple_membership(text) to authenticated;
 
--- 13. Kebun Boba Isometrik (Hay Day Style) & Dekorasi Rumah Bersama
+-- 13. Kebun Boba Isometrik v3 (Hay Day Style: Upgrade Bangunan, Ternak, & Mesin)
 create table if not exists public.garden_state (
   couple_id uuid primary key references public.couple_stats(id) on delete cascade,
   garden_level int not null default 1,
   garden_xp int not null default 0,
-  coins int not null default 150,
+  coins int not null default 200,
+  house_level int not null default 1 check (house_level >= 1 and house_level <= 10),
+  barn_level int not null default 1 check (barn_level >= 1 and barn_level <= 5),
+  silo_level int not null default 1 check (silo_level >= 1 and silo_level <= 5),
   silo_capacity int not null default 50,
   barn_capacity int not null default 50,
+  boba_outfit text not null default 'farmer',
   harvest_counts jsonb not null default '{}'::jsonb,
-  boba_outfits jsonb not null default '{}'::jsonb,
   roadside_slots jsonb not null default '[]'::jsonb,
   updated_at timestamptz not null default now()
 );
@@ -448,6 +451,18 @@ create table if not exists public.garden_machines (
   unique (couple_id, machine_id)
 );
 
+create table if not exists public.garden_animals (
+  id uuid primary key default gen_random_uuid(),
+  couple_id uuid not null references public.couple_stats(id) on delete cascade,
+  animal_type text not null check (animal_type in ('CHICKEN', 'COW')),
+  slot_index int not null check (slot_index >= 0 and slot_index < 8),
+  stage text not null default 'BABY' check (stage in ('BABY', 'ADULT')),
+  feed_count int not null default 0 check (feed_count >= 0),
+  ready_at timestamptz,
+  updated_at timestamptz not null default now(),
+  unique (couple_id, animal_type, slot_index)
+);
+
 create table if not exists public.garden_orders (
   id uuid primary key default gen_random_uuid(),
   couple_id uuid not null references public.couple_stats(id) on delete cascade,
@@ -462,37 +477,27 @@ create table if not exists public.garden_orders (
   unique (couple_id, slot_index)
 );
 
-create table if not exists public.garden_house_items (
-  id uuid primary key default gen_random_uuid(),
-  couple_id uuid references public.couple_stats(id) on delete cascade not null,
-  furniture_id text not null,
-  slot_index int not null,
-  placed_by text,
-  updated_at timestamptz not null default now(),
-  unique (couple_id, slot_index)
-);
-
 alter table public.garden_state enable row level security;
 alter table public.garden_plots enable row level security;
 alter table public.garden_inventory enable row level security;
 alter table public.garden_machines enable row level security;
+alter table public.garden_animals enable row level security;
 alter table public.garden_orders enable row level security;
-alter table public.garden_house_items enable row level security;
 
 grant select, insert, update, delete
-  on public.garden_state, public.garden_plots, public.garden_inventory, public.garden_machines, public.garden_orders, public.garden_house_items
+  on public.garden_state, public.garden_plots, public.garden_inventory, public.garden_machines, public.garden_animals, public.garden_orders
   to authenticated;
 
 create policy "Couple access garden_state" on public.garden_state for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
 create policy "Couple access garden_plots" on public.garden_plots for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
 create policy "Couple access garden_inventory" on public.garden_inventory for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
 create policy "Couple access garden_machines" on public.garden_machines for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
+create policy "Couple access garden_animals" on public.garden_animals for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
 create policy "Couple access garden_orders" on public.garden_orders for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
-create policy "Couple access garden_house_items" on public.garden_house_items for all to authenticated using (public.is_couple_member(couple_id)) with check (public.is_couple_member(couple_id));
 
 alter publication supabase_realtime add table public.garden_state;
 alter publication supabase_realtime add table public.garden_plots;
 alter publication supabase_realtime add table public.garden_inventory;
 alter publication supabase_realtime add table public.garden_machines;
+alter publication supabase_realtime add table public.garden_animals;
 alter publication supabase_realtime add table public.garden_orders;
-alter publication supabase_realtime add table public.garden_house_items;

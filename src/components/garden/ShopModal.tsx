@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState } from 'react';
+import React from 'react';
 import {
   Image,
   Modal,
@@ -9,26 +9,17 @@ import {
   Text,
   View,
 } from 'react-native';
+import { SPECIAL_BUILDING_SPRITES, getBobaSprite } from './gardenSprites';
 import {
   BOBA_OUTFITS_CATALOG,
-  FURNITURE_CATALOG,
-  HOUSE_SLOTS_LABELS,
   ROADSIDE_MAX_SLOTS,
-  UPGRADE_MATERIALS_CATALOG,
-  getBarnUsedCount,
-  getInventoryQty,
   getItemDisplayMeta,
-  getSiloUsedCount,
-  type BobaOutfit,
-  type BobaOutfitItem,
-  type FurnitureCatalogItem,
-  type GardenHouseItemRow,
+  type BobaOutfitCatalogItem,
   type GardenInventoryRow,
   type GardenStateRow,
-  type OutfitSlot,
 } from '@/services/gardenService';
 
-export type ShopModalTab = 'silo_barn' | 'roadside' | 'boba' | 'house';
+export type ShopModalTab = 'roadside' | 'boba';
 
 interface ShopModalProps {
   visible: boolean;
@@ -36,15 +27,8 @@ interface ShopModalProps {
   onChangeTab: (tab: ShopModalTab) => void;
   state: GardenStateRow;
   inventory: GardenInventoryRow[];
-  houseItems: GardenHouseItemRow[];
   myUserId: string;
-  myName: string;
-  partnerUserId: string | null;
-  partnerName: string;
-  viewingPartnerBoba: boolean;
-  onToggleViewingPartnerBoba: (viewPartner: boolean) => void;
   busy: boolean;
-  onUpgradeStorage: (target: 'SILO' | 'BARN') => void;
   onListRoadside: (
     itemType: 'CROP' | 'PRODUCT',
     itemId: string,
@@ -52,13 +36,8 @@ interface ShopModalProps {
     price: number
   ) => void;
   onClaimRoadside: (slotIndex: number, isPartnerBoost: boolean) => void;
-  onBuyOutfitOrFurniture: (
-    itemType: 'OUTFIT' | 'FURNITURE',
-    itemId: string,
-    price: number
-  ) => void;
-  onEquipOutfit: (slot: OutfitSlot, itemId: string | null) => void;
-  onPlaceFurniture: (slotIndex: number, furnitureId: string | null) => void;
+  onBuyBobaOutfit: (outfit: BobaOutfitCatalogItem) => void;
+  onEquipBobaOutfit: (outfitId: string) => void;
   onClose: () => void;
 }
 
@@ -68,58 +47,33 @@ export function ShopModal({
   onChangeTab,
   state,
   inventory,
-  houseItems,
   myUserId,
-  myName,
-  partnerUserId,
-  partnerName,
-  viewingPartnerBoba,
-  onToggleViewingPartnerBoba,
   busy,
-  onUpgradeStorage,
   onListRoadside,
   onClaimRoadside,
-  onBuyOutfitOrFurniture,
-  onEquipOutfit,
-  onPlaceFurniture,
+  onBuyBobaOutfit,
+  onEquipBobaOutfit,
   onClose,
 }: ShopModalProps) {
-  const [selectedHouseSlot, setSelectedHouseSlot] = useState<number>(0);
-
-  const siloUsed = getSiloUsedCount(inventory);
-  const barnUsed = getBarnUsedCount(inventory);
-  const siloCap = state.silo_capacity ?? 50;
-  const barnCap = state.barn_capacity ?? 50;
-
-  const cropsInSilo = inventory.filter(
-    (i) => i.item_type === 'CROP' && i.quantity > 0
-  );
-  const goodsInBarn = inventory.filter(
-    (i) =>
-      (i.item_type === 'PRODUCT' || i.item_type === 'MATERIAL') &&
-      i.quantity > 0
-  );
   const sellableItems = inventory.filter(
     (i) =>
-      (i.item_type === 'CROP' || i.item_type === 'PRODUCT') && i.quantity > 0
+      (i.item_type === 'CROP' || i.item_type === 'PRODUCT') &&
+      i.quantity > 0 &&
+      i.item_id !== 'chicken_feed' &&
+      i.item_id !== 'cow_feed'
   );
 
-  const ownedOutfits = new Set(
-    inventory
+  const ownedOutfits = new Set<string>([
+    'farmer',
+    ...inventory
       .filter((i) => i.item_type === 'OUTFIT' && i.quantity > 0)
-      .map((i) => i.item_id)
-  );
-  const ownedFurniture = new Set(
-    inventory
-      .filter((i) => i.item_type === 'FURNITURE' && i.quantity > 0)
-      .map((i) => i.item_id)
-  );
+      .map((i) => i.item_id),
+  ]);
 
-  const activeBobaOwnerId =
-    viewingPartnerBoba && partnerUserId ? partnerUserId : myUserId;
-  const activeOutfit: BobaOutfit =
-    state.boba_outfits?.[activeBobaOwnerId] ?? {};
-  const myOutfit: BobaOutfit = state.boba_outfits?.[myUserId] ?? {};
+  const currentOutfitId = state.boba_outfit || 'farmer';
+  const currentOutfitMeta =
+    BOBA_OUTFITS_CATALOG.find((o) => o.id === currentOutfitId) ??
+    BOBA_OUTFITS_CATALOG[0];
 
   const roadsideSlots = Array.isArray(state.roadside_slots)
     ? state.roadside_slots
@@ -134,10 +88,13 @@ export function ShopModal({
     >
       <View style={styles.backdrop}>
         <View style={styles.sheet}>
-          {/* Header */}
           <View style={styles.header}>
             <View>
-              <Text style={styles.title}>Pusat Kebun & Rumah Kita</Text>
+              <Text style={styles.title}>
+                {activeTab === 'roadside'
+                  ? 'Kios Tepi Jalan'
+                  : 'Lemari Pakaian Boba Bersama'}
+              </Text>
               <Text style={styles.coinBadge}>🪙 {state.coins} Koin Bersama</Text>
             </View>
             <Pressable onPress={onClose} style={styles.closeBtn}>
@@ -145,14 +102,11 @@ export function ShopModal({
             </Pressable>
           </View>
 
-          {/* 4 Tab Utama */}
           <View style={styles.tabBar}>
             {(
               [
-                { id: 'silo_barn', label: 'Silo & Barn', emoji: '🌾' },
-                { id: 'roadside', label: 'Kios Jalan', emoji: '🏪' },
-                { id: 'boba', label: 'Baju Boba', emoji: '🐻' },
-                { id: 'house', label: 'Rumah Kita', emoji: '🏡' },
+                { id: 'roadside', label: 'Kios Tepi Jalan', emoji: '🏪' },
+                { id: 'boba', label: 'Kostum Boba Kita', emoji: '🐻' },
               ] as const
             ).map((t) => {
               const active = activeTab === t.id;
@@ -177,161 +131,21 @@ export function ShopModal({
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.body}
           >
-            {/* === TAB 1: SILO & BARN === */}
-            {activeTab === 'silo_barn' ? (
-              <>
-                {/* Kartu SILO */}
-                <View style={styles.storageCard}>
-                  <View style={styles.storageTop}>
-                    <Image
-                      source={require('../../../assets/garden/silo.png')}
-                      style={styles.buildingThumb}
-                      resizeMode="contain"
-                    />
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.storageTitle}>
-                        Silo Tanaman ({siloUsed}/{siloCap})
-                      </Text>
-                      <View style={styles.meterTrack}>
-                        <View
-                          style={[
-                            styles.meterFillSilo,
-                            {
-                              width: `${Math.min(
-                                100,
-                                Math.round((siloUsed / Math.max(1, siloCap)) * 100)
-                              )}%`,
-                            },
-                          ]}
-                        />
-                      </View>
-                      <Text style={styles.storageHint}>
-                        Menyimpan hasil panen ladang.
-                      </Text>
-                    </View>
-                    <Pressable
-                      disabled={busy}
-                      onPress={() => onUpgradeStorage('SILO')}
-                      style={styles.upgradeBtn}
-                    >
-                      <Text style={styles.upgradeBtnText}>+25 Slot</Text>
-                    </Pressable>
-                  </View>
-
-                  <View style={styles.itemGrid}>
-                    {cropsInSilo.length === 0 ? (
-                      <Text style={styles.emptyText}>
-                        Silo masih kosong. Yuk tanam & panen di ladang!
-                      </Text>
-                    ) : (
-                      cropsInSilo.map((item) => {
-                        const meta = getItemDisplayMeta('CROP', item.item_id);
-                        return (
-                          <View key={item.id} style={styles.stockChip}>
-                            <Text style={styles.stockEmoji}>{meta.emoji}</Text>
-                            <Text style={styles.stockName} numberOfLines={1}>
-                              {meta.name}
-                            </Text>
-                            <Text style={styles.stockQty}>x{item.quantity}</Text>
-                          </View>
-                        );
-                      })
-                    )}
-                  </View>
-                </View>
-
-                {/* Kartu BARN */}
-                <View style={styles.storageCard}>
-                  <View style={styles.storageTop}>
-                    <Image
-                      source={require('../../../assets/garden/barn.png')}
-                      style={styles.buildingThumb}
-                      resizeMode="contain"
-                    />
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.storageTitle}>
-                        Lumbung Barn ({barnUsed}/{barnCap})
-                      </Text>
-                      <View style={styles.meterTrack}>
-                        <View
-                          style={[
-                            styles.meterFillBarn,
-                            {
-                              width: `${Math.min(
-                                100,
-                                Math.round((barnUsed / Math.max(1, barnCap)) * 100)
-                              )}%`,
-                            },
-                          ]}
-                        />
-                      </View>
-                      <Text style={styles.storageHint}>
-                        Menyimpan produk mesin & material upgrade.
-                      </Text>
-                    </View>
-                    <Pressable
-                      disabled={busy}
-                      onPress={() => onUpgradeStorage('BARN')}
-                      style={styles.upgradeBtn}
-                    >
-                      <Text style={styles.upgradeBtnText}>+25 Slot</Text>
-                    </Pressable>
-                  </View>
-
-                  <View style={styles.matBar}>
-                    {UPGRADE_MATERIALS_CATALOG.map((mat) => (
-                      <View key={mat.id} style={styles.matPill}>
-                        <Text style={styles.matText}>
-                          {mat.emoji} {mat.name}:{' '}
-                          {getInventoryQty(inventory, 'MATERIAL', mat.id)}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-
-                  <View style={styles.itemGrid}>
-                    {goodsInBarn.length === 0 ? (
-                      <Text style={styles.emptyText}>
-                        Belum ada roti/pakan/material di Barn.
-                      </Text>
-                    ) : (
-                      goodsInBarn.map((item) => {
-                        const meta = getItemDisplayMeta(
-                          item.item_type,
-                          item.item_id
-                        );
-                        return (
-                          <View key={item.id} style={styles.stockChip}>
-                            <Text style={styles.stockEmoji}>{meta.emoji}</Text>
-                            <Text style={styles.stockName} numberOfLines={1}>
-                              {meta.name}
-                            </Text>
-                            <Text style={styles.stockQty}>x{item.quantity}</Text>
-                          </View>
-                        );
-                      })
-                    )}
-                  </View>
-                </View>
-              </>
-            ) : null}
-
-            {/* === TAB 2: ROADSIDE SHOP (KIOS TEPI JALAN) === */}
+            {/* === TAB 1: KIOS TEPI JALAN (ROADSIDE SHOP) === */}
             {activeTab === 'roadside' ? (
               <>
                 <View style={styles.roadsideBanner}>
                   <Image
-                    source={require('../../../assets/garden/roadside_shop.png')}
+                    source={SPECIAL_BUILDING_SPRITES.roadside_shop}
                     style={styles.roadsideImg}
                     resizeMode="contain"
                   />
                   <View style={{ flex: 1 }}>
                     <Text style={styles.storageTitle}>
-                      Kios Tepi Jalan ({roadsideSlots.length}/{ROADSIDE_MAX_SLOTS}{' '}
-                      Kotak)
+                      Kotak Pajangan ({roadsideSlots.length}/{ROADSIDE_MAX_SLOTS})
                     </Text>
                     <Text style={styles.storageHint}>
-                      Pasang hasil panen/olahan untuk dijual jadi Koin Bersama.
+                      Jual hasil panen, telur, susu, & olahan jadi Koin Bersama.
                       Pasangan bisa bantu klaim dengan bonus +25%!
                     </Text>
                   </View>
@@ -344,9 +158,7 @@ export function ShopModal({
                       return (
                         <View key={`crate_${idx}`} style={styles.crateEmpty}>
                           <Text style={styles.crateEmptyIcon}>📦</Text>
-                          <Text style={styles.crateEmptyText}>
-                            Kotak #{idx + 1} Kosong
-                          </Text>
+                          <Text style={styles.crateEmptyText}>Kosong</Text>
                         </View>
                       );
                     }
@@ -360,7 +172,7 @@ export function ShopModal({
                           {slot.quantity}x {meta.name}
                         </Text>
                         <Text style={styles.crateSeller}>
-                          Oleh {slot.sellerName}
+                          {slot.sellerName}
                         </Text>
                         <Pressable
                           disabled={busy}
@@ -374,7 +186,7 @@ export function ShopModal({
                         >
                           <Text style={styles.claimCrateText}>
                             {isPartnersListing
-                              ? `💕 Bantu +🪙${Math.round(slot.price * 1.25)}`
+                              ? `💕 +🪙${Math.round(slot.price * 1.25)}`
                               : `Jual +🪙${slot.price}`}
                           </Text>
                         </Pressable>
@@ -384,11 +196,11 @@ export function ShopModal({
                 </View>
 
                 <Text style={styles.subHeading}>
-                  Pilih Stok Silo/Barn untuk Dipajang di Kios
+                  Pilih Stok Silo/Barn untuk Dijual
                 </Text>
                 {sellableItems.length === 0 ? (
                   <Text style={styles.emptyText}>
-                    Belum ada stok panen/olahan untuk dijual.
+                    Belum ada stok hasil panen/olahan untuk dijual.
                   </Text>
                 ) : (
                   <View style={styles.sellList}>
@@ -435,245 +247,79 @@ export function ShopModal({
               </>
             ) : null}
 
-            {/* === TAB 3: LEMARI & TOKO PAKAIAN BOBA === */}
+            {/* === TAB 2: 1 KARAKTER BOBA BERSAMA (SPRITE KOSTUM PENUH) === */}
             {activeTab === 'boba' ? (
               <>
-                <View style={styles.bobaPreviewCard}>
-                  <View style={styles.bobaSwitchRow}>
-                    <Pressable
-                      onPress={() => onToggleViewingPartnerBoba(false)}
-                      style={[
-                        styles.ownerPill,
-                        !viewingPartnerBoba && styles.ownerPillActive,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.ownerPillText,
-                          !viewingPartnerBoba && styles.ownerPillTextActive,
-                        ]}
-                      >
-                        🐻 Boba {myName}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={() => onToggleViewingPartnerBoba(true)}
-                      style={[
-                        styles.ownerPill,
-                        viewingPartnerBoba && styles.ownerPillActive,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.ownerPillText,
-                          viewingPartnerBoba && styles.ownerPillTextActive,
-                        ]}
-                      >
-                        💕 Boba {partnerName}
-                      </Text>
-                    </Pressable>
-                  </View>
-
-                  <Text style={styles.storageHint}>
-                    {viewingPartnerBoba
-                      ? `Melihat penampilan Boba milik ${partnerName} di kebun.`
-                      : 'Beli pakaian dengan Koin Bersama & pakaikan ke slot Boba milikmu!'}
-                  </Text>
-
-                  <View style={styles.equippedRow}>
-                    {(['hat', 'glasses', 'scarf', 'shirt', 'accessory'] as OutfitSlot[]).map(
-                      (slot) => {
-                        const eqId = activeOutfit[slot];
-                        const eqItem = BOBA_OUTFITS_CATALOG.find(
-                          (o) => o.id === eqId
-                        );
-                        return (
-                          <Pressable
-                            key={slot}
-                            disabled={viewingPartnerBoba || !eqItem}
-                            onPress={() => onEquipOutfit(slot, null)}
-                            style={styles.eqSlot}
-                          >
-                            <Text style={styles.eqEmoji}>
-                              {eqItem?.emoji ?? '➕'}
-                            </Text>
-                            <Text style={styles.eqSlotLabel}>{slot}</Text>
-                          </Pressable>
-                        );
-                      }
-                    )}
+                <View style={styles.bobaHeroCard}>
+                  <Image
+                    source={getBobaSprite(currentOutfitId)}
+                    style={styles.bobaHeroImg}
+                    resizeMode="contain"
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.bobaHeroTag}>
+                      BOBA PENJAGA KEBUN KITA
+                    </Text>
+                    <Text style={styles.storageTitle}>
+                      {currentOutfitMeta.name}
+                    </Text>
+                    <Text style={styles.storageHint}>
+                      Satu Boba milik berdua — setiap pergantian pakaian
+                      langsung terlihat real-time di HP pasanganmu!
+                    </Text>
                   </View>
                 </View>
 
-                <View style={styles.shopCatalogList}>
-                  {BOBA_OUTFITS_CATALOG.map((item: BobaOutfitItem) => {
-                    const owned = ownedOutfits.has(item.id);
-                    const equippedByMe = myOutfit[item.slot] === item.id;
+                <View style={styles.outfitGrid}>
+                  {BOBA_OUTFITS_CATALOG.map((outfit) => {
+                    const owned = ownedOutfits.has(outfit.id);
+                    const equipped = currentOutfitId === outfit.id;
+
                     return (
-                      <View key={item.id} style={styles.catalogRow}>
-                        <Text style={styles.catalogEmoji}>{item.emoji}</Text>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.catalogName}>{item.name}</Text>
-                          <Text style={styles.catalogMeta}>
-                            Slot: {item.slot.toUpperCase()} ·{' '}
-                            {owned ? 'Sudah dimiliki' : `🪙 ${item.price}`}
-                          </Text>
-                        </View>
-                        {owned ? (
+                      <View
+                        key={outfit.id}
+                        style={[
+                          styles.outfitCard,
+                          equipped && styles.outfitCardEquipped,
+                        ]}
+                      >
+                        <Image
+                          source={getBobaSprite(outfit.id)}
+                          style={styles.outfitThumb}
+                          resizeMode="contain"
+                        />
+                        <Text style={styles.outfitName} numberOfLines={1}>
+                          {outfit.name}
+                        </Text>
+                        <Text style={styles.outfitSub} numberOfLines={2}>
+                          {outfit.subtitle}
+                        </Text>
+
+                        {equipped ? (
+                          <View style={styles.equippedPill}>
+                            <Text style={styles.equippedPillText}>
+                              ✓ Dipakai
+                            </Text>
+                          </View>
+                        ) : owned ? (
                           <Pressable
                             disabled={busy}
-                            onPress={() =>
-                              onEquipOutfit(
-                                item.slot,
-                                equippedByMe ? null : item.id
-                              )
-                            }
-                            style={[
-                              styles.equipBtn,
-                              equippedByMe && styles.unequipBtn,
-                            ]}
+                            onPress={() => onEquipBobaOutfit(outfit.id)}
+                            style={styles.wearBtn}
                           >
-                            <Text style={styles.equipBtnText}>
-                              {equippedByMe ? 'Lepas' : 'Pakai'}
-                            </Text>
+                            <Text style={styles.wearBtnText}>Pakai</Text>
                           </Pressable>
                         ) : (
                           <Pressable
-                            disabled={busy || state.coins < item.price}
-                            onPress={() =>
-                              onBuyOutfitOrFurniture(
-                                'OUTFIT',
-                                item.id,
-                                item.price
-                              )
-                            }
+                            disabled={busy || state.coins < outfit.price}
+                            onPress={() => onBuyBobaOutfit(outfit)}
                             style={[
                               styles.buyBtn,
-                              state.coins < item.price && styles.btnDisabled,
+                              state.coins < outfit.price && styles.btnDisabled,
                             ]}
                           >
                             <Text style={styles.buyBtnText}>
-                              Beli 🪙{item.price}
-                            </Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    );
-                  })}
-                </View>
-              </>
-            ) : null}
-
-            {/* === TAB 4: DEKORASI RUMAH KAYU BERSAMA === */}
-            {activeTab === 'house' ? (
-              <>
-                <View style={styles.houseRoomCard}>
-                  <View style={styles.houseHeaderRow}>
-                    <Image
-                      source={require('../../../assets/garden/house.png')}
-                      style={styles.houseThumb}
-                      resizeMode="contain"
-                    />
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.storageTitle}>
-                        Interior Rumah Kayu Bersama
-                      </Text>
-                      <Text style={styles.storageHint}>
-                        Pilih salah satu dari 6 sudut ruangan lalu pasang perabot
-                        favorit kalian!
-                      </Text>
-                    </View>
-                  </View>
-
-                  <View style={styles.roomGrid}>
-                    {HOUSE_SLOTS_LABELS.map((label, idx) => {
-                      const placed = houseItems.find(
-                        (h) => h.slot_index === idx
-                      );
-                      const fur = FURNITURE_CATALOG.find(
-                        (f) => f.id === placed?.furniture_id
-                      );
-                      const selected = selectedHouseSlot === idx;
-                      return (
-                        <Pressable
-                          key={`room_slot_${idx}`}
-                          onPress={() => setSelectedHouseSlot(idx)}
-                          style={[
-                            styles.roomSlot,
-                            selected && styles.roomSlotSelected,
-                          ]}
-                        >
-                          <Text style={styles.roomSlotEmoji}>
-                            {fur?.emoji ?? '🪑'}
-                          </Text>
-                          <Text style={styles.roomSlotName} numberOfLines={1}>
-                            {fur?.name ?? 'Kosong'}
-                          </Text>
-                          <Text style={styles.roomSlotSub} numberOfLines={1}>
-                            {label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </View>
-
-                <Text style={styles.subHeading}>
-                  Toko Perabotan (Pasang ke: {HOUSE_SLOTS_LABELS[selectedHouseSlot]})
-                </Text>
-
-                <View style={styles.shopCatalogList}>
-                  {FURNITURE_CATALOG.map((fur: FurnitureCatalogItem) => {
-                    const owned = ownedFurniture.has(fur.id);
-                    const placedHere =
-                      houseItems.find((h) => h.slot_index === selectedHouseSlot)
-                        ?.furniture_id === fur.id;
-
-                    return (
-                      <View key={fur.id} style={styles.catalogRow}>
-                        <Text style={styles.catalogEmoji}>{fur.emoji}</Text>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.catalogName}>{fur.name}</Text>
-                          <Text style={styles.catalogMeta}>
-                            {fur.category} ·{' '}
-                            {owned ? 'Sudah dimiliki' : `🪙 ${fur.price}`}
-                          </Text>
-                        </View>
-                        {owned ? (
-                          <Pressable
-                            disabled={busy}
-                            onPress={() =>
-                              onPlaceFurniture(
-                                selectedHouseSlot,
-                                placedHere ? null : fur.id
-                              )
-                            }
-                            style={[
-                              styles.equipBtn,
-                              placedHere && styles.unequipBtn,
-                            ]}
-                          >
-                            <Text style={styles.equipBtnText}>
-                              {placedHere ? 'Angkat' : 'Pasang'}
-                            </Text>
-                          </Pressable>
-                        ) : (
-                          <Pressable
-                            disabled={busy || state.coins < fur.price}
-                            onPress={() =>
-                              onBuyOutfitOrFurniture(
-                                'FURNITURE',
-                                fur.id,
-                                fur.price
-                              )
-                            }
-                            style={[
-                              styles.buyBtn,
-                              state.coins < fur.price && styles.btnDisabled,
-                            ]}
-                          >
-                            <Text style={styles.buyBtnText}>
-                              Beli 🪙{fur.price}
+                              Beli 🪙{outfit.price}
                             </Text>
                           </Pressable>
                         )}
@@ -697,7 +343,7 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   sheet: {
-    maxHeight: '89%',
+    maxHeight: '88%',
     backgroundColor: '#FFF9EE',
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
@@ -732,13 +378,16 @@ const styles = StyleSheet.create({
   },
   tabBar: {
     flexDirection: 'row',
-    gap: 6,
+    gap: 8,
     marginBottom: 12,
   },
   tabItem: {
     flex: 1,
+    flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 8,
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
     borderRadius: 14,
     backgroundColor: '#F3E5CE',
   },
@@ -749,10 +398,9 @@ const styles = StyleSheet.create({
     fontSize: 16,
   },
   tabText: {
-    fontSize: 10.5,
+    fontSize: 12,
     fontWeight: '800',
     color: '#5B371D',
-    marginTop: 2,
   },
   tabTextActive: {
     color: '#FFFFFF',
@@ -760,23 +408,6 @@ const styles = StyleSheet.create({
   body: {
     gap: 12,
     paddingBottom: 24,
-  },
-  storageCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 20,
-    padding: 14,
-    borderWidth: 1.5,
-    borderColor: '#EAD7BD',
-    gap: 12,
-  },
-  storageTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  buildingThumb: {
-    width: 54,
-    height: 54,
   },
   storageTitle: {
     fontSize: 14.5,
@@ -788,84 +419,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#8C6747',
     marginTop: 3,
-  },
-  meterTrack: {
-    height: 8,
-    borderRadius: 99,
-    backgroundColor: '#EFE3D0',
-    overflow: 'hidden',
-    marginTop: 6,
-  },
-  meterFillSilo: {
-    height: '100%',
-    backgroundColor: '#E59F38',
-    borderRadius: 99,
-  },
-  meterFillBarn: {
-    height: '100%',
-    backgroundColor: '#D9534F',
-    borderRadius: 99,
-  },
-  upgradeBtn: {
-    backgroundColor: '#3B9B54',
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 12,
-  },
-  upgradeBtnText: {
-    fontSize: 11.5,
-    fontWeight: '800',
-    color: '#FFFFFF',
-  },
-  matBar: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  matPill: {
-    backgroundColor: '#FFF3DF',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-  },
-  matText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#6C472B',
-  },
-  itemGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  stockChip: {
-    width: '31%',
-    backgroundColor: '#FFF9EF',
-    borderRadius: 12,
-    padding: 8,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#ECD9BE',
-  },
-  stockEmoji: {
-    fontSize: 22,
-  },
-  stockName: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#4F311C',
-    marginTop: 2,
-  },
-  stockQty: {
-    fontSize: 12,
-    fontWeight: '900',
-    color: '#C2641E',
-  },
-  emptyText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#997A5C',
-    fontStyle: 'italic',
   },
   roadsideBanner: {
     flexDirection: 'row',
@@ -888,7 +441,7 @@ const styles = StyleSheet.create({
   },
   crateEmpty: {
     width: '31.5%',
-    minHeight: 96,
+    minHeight: 88,
     backgroundColor: '#F5E7D2',
     borderRadius: 14,
     borderWidth: 1.5,
@@ -899,15 +452,14 @@ const styles = StyleSheet.create({
     padding: 8,
   },
   crateEmptyIcon: {
-    fontSize: 22,
-    opacity: 0.6,
+    fontSize: 20,
+    opacity: 0.55,
   },
   crateEmptyText: {
     fontSize: 10.5,
     fontWeight: '700',
     color: '#9A7856',
-    textAlign: 'center',
-    marginTop: 4,
+    marginTop: 3,
   },
   crateFilled: {
     width: '31.5%',
@@ -920,7 +472,7 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   crateEmoji: {
-    fontSize: 24,
+    fontSize: 23,
   },
   crateTitle: {
     fontSize: 11,
@@ -953,6 +505,12 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     color: '#5B371D',
     marginTop: 4,
+  },
+  emptyText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#997A5C',
+    fontStyle: 'italic',
   },
   sellList: {
     gap: 8,
@@ -991,162 +549,102 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#FFFFFF',
   },
-  bobaPreviewCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 18,
-    padding: 14,
-    borderWidth: 1.5,
-    borderColor: '#EAD7BD',
-    gap: 10,
-  },
-  bobaSwitchRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  ownerPill: {
-    flex: 1,
-    paddingVertical: 8,
-    borderRadius: 12,
-    backgroundColor: '#F3E5CE',
-    alignItems: 'center',
-  },
-  ownerPillActive: {
-    backgroundColor: '#E15B78',
-  },
-  ownerPillText: {
-    fontSize: 12,
-    fontWeight: '800',
-    color: '#5B371D',
-  },
-  ownerPillTextActive: {
-    color: '#FFFFFF',
-  },
-  equippedRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 6,
-  },
-  eqSlot: {
-    flex: 1,
-    backgroundColor: '#FFF7E8',
-    borderRadius: 12,
-    paddingVertical: 8,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#E6CFAF',
-  },
-  eqEmoji: {
-    fontSize: 20,
-  },
-  eqSlotLabel: {
-    fontSize: 9.5,
-    fontWeight: '700',
-    color: '#7A5434',
-    marginTop: 2,
-  },
-  shopCatalogList: {
-    gap: 8,
-  },
-  catalogRow: {
+  bobaHeroCard: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: '#FFFFFF',
-    padding: 11,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#EAD7BD',
-    gap: 10,
-  },
-  catalogEmoji: {
-    fontSize: 26,
-  },
-  catalogName: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: '#4F311C',
-  },
-  catalogMeta: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#8C6747',
-  },
-  buyBtn: {
-    backgroundColor: '#D9822B',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
-  },
-  btnDisabled: {
-    opacity: 0.45,
-  },
-  buyBtnText: {
-    fontSize: 11.5,
-    fontWeight: '800',
-    color: '#FFFFFF',
-  },
-  equipBtn: {
-    backgroundColor: '#3B9B54',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 10,
-  },
-  unequipBtn: {
-    backgroundColor: '#9E5A47',
-  },
-  equipBtnText: {
-    fontSize: 11.5,
-    fontWeight: '800',
-    color: '#FFFFFF',
-  },
-  houseRoomCard: {
-    backgroundColor: '#FFF6EA',
     borderRadius: 20,
     padding: 14,
     borderWidth: 2,
-    borderColor: '#DFB689',
+    borderColor: '#E8C5A5',
     gap: 12,
   },
-  houseHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+  bobaHeroImg: {
+    width: 72,
+    height: 92,
   },
-  houseThumb: {
-    width: 56,
-    height: 56,
+  bobaHeroTag: {
+    fontSize: 10,
+    fontWeight: '900',
+    color: '#D97745',
   },
-  roomGrid: {
+  outfitGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
+    gap: 10,
   },
-  roomSlot: {
-    width: '31.5%',
+  outfitCard: {
+    width: '48%',
     backgroundColor: '#FFFFFF',
-    borderRadius: 14,
-    padding: 10,
+    borderRadius: 18,
+    padding: 12,
     alignItems: 'center',
     borderWidth: 1.5,
-    borderColor: '#E5CFAF',
+    borderColor: '#EAD7BD',
+    gap: 4,
   },
-  roomSlotSelected: {
-    borderColor: '#E15B78',
+  outfitCardEquipped: {
+    borderColor: '#3B9B54',
     borderWidth: 2.5,
-    backgroundColor: '#FFF0F3',
+    backgroundColor: '#F6FFF8',
   },
-  roomSlotEmoji: {
-    fontSize: 24,
+  outfitThumb: {
+    width: 68,
+    height: 86,
   },
-  roomSlotName: {
-    fontSize: 11,
-    fontWeight: '800',
+  outfitName: {
+    fontSize: 12.5,
+    fontWeight: '900',
     color: '#4F311C',
-    marginTop: 3,
+    marginTop: 2,
   },
-  roomSlotSub: {
-    fontSize: 9,
+  outfitSub: {
+    fontSize: 10.5,
     fontWeight: '600',
     color: '#8C6747',
-    marginTop: 1,
+    textAlign: 'center',
+    minHeight: 28,
+  },
+  equippedPill: {
+    marginTop: 4,
+    width: '100%',
+    backgroundColor: '#DCFCE7',
+    paddingVertical: 7,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  equippedPillText: {
+    fontSize: 11.5,
+    fontWeight: '900',
+    color: '#166534',
+  },
+  wearBtn: {
+    marginTop: 4,
+    width: '100%',
+    backgroundColor: '#3B9B54',
+    paddingVertical: 8,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  wearBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  buyBtn: {
+    marginTop: 4,
+    width: '100%',
+    backgroundColor: '#D9822B',
+    paddingVertical: 8,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  buyBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  btnDisabled: {
+    opacity: 0.48,
   },
 });

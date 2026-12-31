@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
@@ -8,80 +8,141 @@ import {
   Text,
   View,
 } from 'react-native';
-import {
-  BOBA_OUTFITS_CATALOG,
-  type BobaOutfit,
-} from '@/services/gardenService';
+import { getBobaSprite } from './gardenSprites';
 
 interface BobaCharacterProps {
-  outfit: BobaOutfit;
-  ownerLabel: string;
+  outfitId: string;
   onPress: () => void;
 }
 
-const ROAM_WAYPOINTS: Array<{ x: number; y: number }> = [
-  { x: 350, y: 315 }, // dekat teras Rumah Kayu
-  { x: 475, y: 275 }, // halaman depan Barn
-  { x: 650, y: 275 }, // dekat Silo
-  { x: 800, y: 330 }, // depan Bakery
-  { x: 830, y: 470 }, // jalur kanan kebun
-  { x: 660, y: 615 }, // jalur bawah plot
-  { x: 470, y: 645 }, // dekat Kios Tepi Jalan
-  { x: 355, y: 530 }, // dekat Papan Pesanan
-  { x: 420, y: 410 }, // sisi kiri ladang
-];
-
-const CUTE_QUOTES = [
-  'Panen gandum yuk! 🌾',
-  'Wangi roti hangat~ 🍞',
-  'Kebun kita subur! 💕',
-  'Cek truk pesanan! 🚚',
-  'Jangan lupa siram~ 💧',
-];
-
-function findEmoji(itemId?: string | null): string | null {
-  if (!itemId) return null;
-  return BOBA_OUTFITS_CATALOG.find((o) => o.id === itemId)?.emoji ?? null;
+interface ObstacleRect {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
 }
 
-export function BobaCharacter({
-  outfit,
-  ownerLabel,
-  onPress,
-}: BobaCharacterProps) {
-  const pos = useRef(new Animated.ValueXY({ x: 420, y: 410 })).current;
+// Zona terlarang (Bangunan, Kandang, & Sungai) dengan margin aman kaki Boba
+const BUILDING_OBSTACLES: ObstacleRect[] = [
+  { minX: 115, maxX: 330, minY: 75, maxY: 270 }, // Rumah Utama
+  { minX: 390, maxX: 575, minY: 60, maxY: 245 }, // Barn
+  { minX: 575, maxX: 720, minY: 55, maxY: 242 }, // Silo
+  { minX: 755, maxX: 925, minY: 75, maxY: 255 }, // Feed Mill
+  { minX: 935, maxX: 1110, minY: 125, maxY: 298 }, // Bakery
+  { minX: 85, maxX: 298, minY: 315, maxY: 482 }, // Kandang Ayam
+  { minX: 85, maxX: 298, minY: 498, maxY: 658 }, // Kandang Sapi
+  { minX: 940, maxX: 1135, minY: 335, maxY: 508 }, // Dairy
+  { minX: 915, maxX: 1115, minY: 520, maxY: 695 }, // Sugar Mill
+  { minX: 290, maxX: 432, minY: 655, maxY: 798 }, // Papan Pesanan
+  { minX: 470, maxX: 645, minY: 695, maxY: 855 }, // Kios Tepi Jalan
+];
+
+/**
+ * Validasi titik jalan Boba: hanya boleh di jalur tanah & rumput kosong.
+ * Menghindari belah ketupat plot tanaman 4x4, seluruh bangunan/kandang, & sungai.
+ */
+export function isPointWalkable(x: number, y: number): boolean {
+  // Batas tepi peta & sungai timur
+  if (x < 285 || x > 915 || y < 270 || y > 688) {
+    return false;
+  }
+
+  // Belah ketupat area Plot Tanaman 4x4 (pusat 610, 513 dengan buffer aman)
+  const plotDiamondNorm =
+    Math.abs(x - 610) / 252 + Math.abs(y - 513) / 148;
+  if (plotDiamondNorm < 1.0) {
+    return false;
+  }
+
+  // Cek tabrakan terhadap setiap kotak bangunan & kandang
+  for (const obs of BUILDING_OBSTACLES) {
+    if (
+      x >= obs.minX &&
+      x <= obs.maxX &&
+      y >= obs.minY &&
+      y <= obs.maxY
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isSegmentWalkable(
+  from: { x: number; y: number },
+  to: { x: number; y: number }
+): boolean {
+  const steps = 14;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const px = from.x + (to.x - from.x) * t;
+    const py = from.y + (to.y - from.y) * t;
+    if (!isPointWalkable(px, py)) return false;
+  }
+  return true;
+}
+
+// Jaringan titik jalur tanah melingkari kebun (terhubung berurutan tanpa memotong plot)
+const PATH_NODES: Array<{ x: number; y: number; neighbors: number[] }> = [
+  { x: 345, y: 305, neighbors: [1, 7] }, // 0: Sudut Barat-Utara (dekat Rumah & Kandang Ayam)
+  { x: 485, y: 295, neighbors: [0, 2] }, // 1: Jalur depan Barn
+  { x: 635, y: 295, neighbors: [1, 3] }, // 2: Jalur depan Silo
+  { x: 785, y: 302, neighbors: [2, 4] }, // 3: Jalur depan Feed Mill
+  { x: 882, y: 345, neighbors: [3, 5] }, // 4: Sudut Timur-Utara (antara Bakery & Dairy)
+  { x: 885, y: 505, neighbors: [4, 6] }, // 5: Jalur Timur (samping Dairy & Sugar Mill)
+  { x: 765, y: 655, neighbors: [5, 8] }, // 6: Jalur Tenggara
+  { x: 340, y: 475, neighbors: [0, 9] }, // 7: Jalur Barat (antara Kandang Ayam & Sapi)
+  { x: 565, y: 668, neighbors: [6, 9] }, // 8: Jalur Selatan (antara Ladang & Kios)
+  { x: 350, y: 618, neighbors: [7, 8] }, // 9: Sudut Barat-Selatan (dekat Kandang Sapi & Pesanan)
+];
+
+const BOBA_CHATS = [
+  'Gandumnya segar! 🌾',
+  'Cek ayam & sapi yuk~ 🐣',
+  'Susu segarnya siap! 🥛',
+  'Kebun kita rapi! 💕',
+];
+
+export function BobaCharacter({ outfitId, onPress }: BobaCharacterProps) {
+  const startNode = PATH_NODES[0];
+  const pos = useRef(
+    new Animated.ValueXY({ x: startNode.x, y: startNode.y })
+  ).current;
   const bobAnim = useRef(new Animated.Value(0)).current;
-  const currentPosRef = useRef({ x: 420, y: 410 });
+
+  const currentNodeIdxRef = useRef<number>(0);
+  const currentPosRef = useRef({ x: startNode.x, y: startNode.y });
 
   const [facingLeft, setFacingLeft] = useState(false);
   const [isWalking, setIsWalking] = useState(true);
-  const [speechBubble, setSpeechBubble] = useState<string | null>(
-    'Selamat datang di kebun! 🐻'
-  );
+  const [depthZ, setDepthZ] = useState<number>(() => Math.round(startNode.y));
+  const [bubble, setBubble] = useState<string | null>(null);
 
-  const outfitBadges = useMemo(() => {
-    return {
-      hat: findEmoji(outfit?.hat),
-      glasses: findEmoji(outfit?.glasses),
-      scarf: findEmoji(outfit?.scarf),
-      shirt: findEmoji(outfit?.shirt),
-      accessory: findEmoji(outfit?.accessory),
+  // Sinkronisasi zIndex dinamis sesuai posisi Y kaki Boba
+  useEffect(() => {
+    const subId = pos.y.addListener(({ value }) => {
+      const nextZ = Math.max(10, Math.round(value));
+      setDepthZ((prev) => (Math.abs(prev - nextZ) >= 4 ? nextZ : prev));
+    });
+    return () => {
+      pos.y.removeListener(subId);
     };
-  }, [outfit]);
+  }, [pos.y]);
 
-  // Animasi memantul halus (idle/walk bobbing)
+  // Animasi langkah kaki halus
   useEffect(() => {
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(bobAnim, {
-          toValue: -7,
-          duration: 360,
+          toValue: -5,
+          duration: 320,
           easing: Easing.inOut(Easing.quad),
           useNativeDriver: true,
         }),
         Animated.timing(bobAnim, {
           toValue: 0,
-          duration: 360,
+          duration: 320,
           easing: Easing.inOut(Easing.quad),
           useNativeDriver: true,
         }),
@@ -91,61 +152,77 @@ export function BobaCharacter({
     return () => loop.stop();
   }, [bobAnim]);
 
-  // AI Roaming bebas mengitari jalur kebun isometrik
+  // AI Pathfinding hanya melewati graf segmen walkable
   useEffect(() => {
     let cancelled = false;
     let pauseTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const walkNext = () => {
+    const stepToNextNode = () => {
       if (cancelled) return;
-      const target =
-        ROAM_WAYPOINTS[Math.floor(Math.random() * ROAM_WAYPOINTS.length)];
-      const dx = target.x - currentPosRef.current.x;
-      const dy = target.y - currentPosRef.current.y;
-      const dist = Math.hypot(dx, dy);
-      const duration = Math.max(2200, Math.min(5600, Math.round(dist * 17)));
+      const curNode = PATH_NODES[currentNodeIdxRef.current] ?? PATH_NODES[0];
+      const validNeighbors = curNode.neighbors.filter((nIdx) => {
+        const candidate = PATH_NODES[nIdx];
+        return (
+          candidate &&
+          isPointWalkable(candidate.x, candidate.y) &&
+          isSegmentWalkable(currentPosRef.current, candidate)
+        );
+      });
 
-      if (Math.abs(dx) > 8) {
+      const chosenIdx =
+        validNeighbors.length > 0
+          ? validNeighbors[Math.floor(Math.random() * validNeighbors.length)]
+          : curNode.neighbors[0] ?? 0;
+      const targetNode = PATH_NODES[chosenIdx];
+
+      const dx = targetNode.x - currentPosRef.current.x;
+      const dy = targetNode.y - currentPosRef.current.y;
+      const dist = Math.hypot(dx, dy);
+      const duration = Math.max(2000, Math.min(5200, Math.round(dist * 18)));
+
+      if (Math.abs(dx) > 6) {
         setFacingLeft(dx < 0);
       }
       setIsWalking(true);
 
       Animated.timing(pos, {
-        toValue: target,
+        toValue: { x: targetNode.x, y: targetNode.y },
         duration,
         easing: Easing.inOut(Easing.sin),
         useNativeDriver: true,
       }).start(({ finished }) => {
         if (cancelled || !finished) return;
-        currentPosRef.current = target;
+        currentNodeIdxRef.current = chosenIdx;
+        currentPosRef.current = { x: targetNode.x, y: targetNode.y };
+        setDepthZ(Math.round(targetNode.y));
         setIsWalking(false);
 
-        if (Math.random() < 0.42) {
-          const quote =
-            CUTE_QUOTES[Math.floor(Math.random() * CUTE_QUOTES.length)];
-          setSpeechBubble(quote);
+        if (Math.random() < 0.35) {
+          setBubble(
+            BOBA_CHATS[Math.floor(Math.random() * BOBA_CHATS.length)]
+          );
           setTimeout(() => {
-            if (!cancelled) setSpeechBubble(null);
-          }, 3200);
+            if (!cancelled) setBubble(null);
+          }, 2600);
         }
 
-        pauseTimer = setTimeout(walkNext, 1400 + Math.random() * 1800);
+        pauseTimer = setTimeout(
+          stepToNextNode,
+          1200 + Math.random() * 1600
+        );
       });
     };
 
-    const initialQuoteTimer = setTimeout(() => {
-      if (!cancelled) setSpeechBubble(null);
-    }, 3500);
-
-    walkNext();
+    stepToNextNode();
 
     return () => {
       cancelled = true;
-      clearTimeout(initialQuoteTimer);
       if (pauseTimer) clearTimeout(pauseTimer);
       pos.stopAnimation();
     };
   }, [pos]);
+
+  const spriteSource = getBobaSprite(outfitId);
 
   return (
     <Animated.View
@@ -153,25 +230,25 @@ export function BobaCharacter({
       style={[
         styles.wrapper,
         {
-          transform: [
-            { translateX: pos.x },
-            { translateY: pos.y },
-          ],
+          zIndex: depthZ,
+          transform: [{ translateX: pos.x }, { translateY: pos.y }],
         },
       ]}
     >
-      <Pressable onPress={onPress} style={styles.touchArea}>
-        {speechBubble ? (
+      <Pressable onPress={onPress} hitSlop={10} style={styles.touchBox}>
+        {bubble ? (
           <View style={styles.speechBubble}>
-            <Text style={styles.speechText}>{speechBubble}</Text>
+            <Text style={styles.speechText}>{bubble}</Text>
           </View>
         ) : null}
 
-        <View style={styles.shadowOval} />
+        {/* Layer 0: Bayangan Pijakan Tanah */}
+        <View style={styles.groundShadow} />
 
+        {/* Layer 1: Sprite Karakter Boba Terintegrasi Kostum Asli */}
         <Animated.View
           style={[
-            styles.spriteBox,
+            styles.characterLayerStack,
             {
               transform: [
                 { translateY: isWalking ? bobAnim : 0 },
@@ -181,31 +258,11 @@ export function BobaCharacter({
           ]}
         >
           <Image
-            source={require('../../../assets/garden/boba.png')}
-            style={styles.bobaImg}
+            source={spriteSource}
+            style={styles.bobaSprite}
             resizeMode="contain"
           />
-
-          {outfitBadges.hat ? (
-            <Text style={styles.badgeHat}>{outfitBadges.hat}</Text>
-          ) : null}
-          {outfitBadges.glasses ? (
-            <Text style={styles.badgeGlasses}>{outfitBadges.glasses}</Text>
-          ) : null}
-          {outfitBadges.scarf ? (
-            <Text style={styles.badgeScarf}>{outfitBadges.scarf}</Text>
-          ) : null}
-          {outfitBadges.shirt ? (
-            <Text style={styles.badgeShirt}>{outfitBadges.shirt}</Text>
-          ) : null}
-          {outfitBadges.accessory ? (
-            <Text style={styles.badgeAcc}>{outfitBadges.accessory}</Text>
-          ) : null}
         </Animated.View>
-
-        <View style={styles.nameTag}>
-          <Text style={styles.nameTagText}>🐻 Boba · {ownerLabel}</Text>
-        </View>
       </Pressable>
     </Animated.View>
   );
@@ -214,13 +271,12 @@ export function BobaCharacter({
 const styles = StyleSheet.create({
   wrapper: {
     position: 'absolute',
-    left: -46,
-    top: -78,
-    width: 110,
+    left: -42,
+    top: -80,
+    width: 84,
     alignItems: 'center',
-    zIndex: 45,
   },
-  touchArea: {
+  touchBox: {
     alignItems: 'center',
   },
   speechBubble: {
@@ -229,76 +285,32 @@ const styles = StyleSheet.create({
     borderColor: '#D6A77A',
     borderRadius: 12,
     paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginBottom: 3,
-    maxWidth: 138,
-    shadowColor: '#3B2B2E',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.16,
-    shadowRadius: 4,
-    elevation: 3,
+    paddingVertical: 3,
+    marginBottom: 2,
+    minWidth: 96,
   },
   speechText: {
-    fontSize: 10,
-    fontWeight: '700',
+    fontSize: 9.5,
+    fontWeight: '800',
     color: '#5A3A28',
     textAlign: 'center',
   },
-  shadowOval: {
+  groundShadow: {
     position: 'absolute',
-    bottom: 18,
-    width: 48,
-    height: 15,
-    borderRadius: 24,
-    backgroundColor: 'rgba(46, 74, 31, 0.24)',
+    bottom: 3,
+    width: 44,
+    height: 13,
+    borderRadius: 22,
+    backgroundColor: 'rgba(40, 68, 24, 0.26)',
   },
-  spriteBox: {
-    width: 74,
-    height: 92,
+  characterLayerStack: {
+    width: 66,
+    height: 84,
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'flex-end',
   },
-  bobaImg: {
-    width: 72,
-    height: 90,
-  },
-  badgeHat: {
-    position: 'absolute',
-    top: -8,
-    fontSize: 18,
-  },
-  badgeGlasses: {
-    position: 'absolute',
-    top: 23,
-    fontSize: 14,
-  },
-  badgeScarf: {
-    position: 'absolute',
-    top: 40,
-    fontSize: 15,
-  },
-  badgeShirt: {
-    position: 'absolute',
-    bottom: 16,
-    right: 6,
-    fontSize: 14,
-  },
-  badgeAcc: {
-    position: 'absolute',
-    bottom: 22,
-    left: 0,
-    fontSize: 17,
-  },
-  nameTag: {
-    marginTop: 1,
-    backgroundColor: 'rgba(65, 42, 27, 0.82)',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 99,
-  },
-  nameTagText: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    color: '#FFF8EB',
+  bobaSprite: {
+    width: 64,
+    height: 82,
   },
 });
