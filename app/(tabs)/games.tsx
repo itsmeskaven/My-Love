@@ -18,9 +18,9 @@ import {
 import {
   attachGuestToUnoState,
   createWaitingUnoState,
-  UnoCoupleGame,
+  UnoBoard,
   UnoRoomState,
-} from '@/components/games/UnoCoupleGame';
+} from '@/components/games/UnoBoard';
 import {
   awardCoupleXp,
   ensureCoupleContext,
@@ -51,6 +51,7 @@ const WIN_LINES = [
 
 export default function GamesTabScreen() {
   const [myName, setMyName] = useState('Saya');
+  const [partnerName, setPartnerName] = useState<string | null>(null);
   const [myUserId, setMyUserId] = useState<string>('');
   const [stats, setStats] = useState<CoupleStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -75,6 +76,7 @@ export default function GamesTabScreen() {
       ensureCoupleContext()
         .then((ctx) => {
           setMyName(ctx.me.display_name || 'Saya');
+          setPartnerName(ctx.partner?.display_name || null);
           setMyUserId(ctx.userId);
           setStats(ctx.couple);
         })
@@ -118,6 +120,7 @@ export default function GamesTabScreen() {
 
         setMyUserId(ctx.userId);
         setMyName(ctx.me.display_name || 'Saya');
+        setPartnerName(ctx.partner?.display_name || null);
         setStats(ctx.couple);
         await fetchLatestRooms(ctx.couple.id);
 
@@ -318,6 +321,38 @@ export default function GamesTabScreen() {
     }
   };
 
+  const handleStartNextUnoRound = async (
+    room: GameRoom,
+    nextState: UnoRoomState,
+    starterUserId: string
+  ) => {
+    setBusy(true);
+    setRewardBanner(null);
+    try {
+      const { data, error } = await supabase
+        .from('game_rooms')
+        .update({
+          status: 'PLAYING',
+          turn_user_id: starterUserId,
+          state: nextState,
+          winner_name: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', room.id)
+        .select('*')
+        .single();
+      if (error) throw error;
+      if (data) {
+        setRoomsByType((prev) => ({ ...prev, UNO: data as GameRoom }));
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal memulai ronde baru.';
+      Alert.alert('Uno', msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // === Tic-Tac-Toe Lokal ===
   const handleTttCell = async (idx: number) => {
     if (board[idx] !== null || winner !== null) return;
@@ -364,6 +399,30 @@ export default function GamesTabScreen() {
     activeRoom != null &&
     joinedRoomId === activeRoom.id &&
     (activeRoom.status === 'PLAYING' || activeRoom.status === 'FINISHED');
+
+  // Render Meja Penuh 4 Colors / Uno Online saat berada di dalam room aktif Uno
+  if (mode === 'UNO' && inActiveRoom && activeRoom) {
+    return (
+      <UnoBoard
+        room={activeRoom as unknown as GameRoom<UnoRoomState>}
+        myUserId={myUserId}
+        myName={myName}
+        partnerProfileName={partnerName}
+        busy={busy}
+        onExit={() => {
+          setMode('MENU');
+          setJoinedRoomId(null);
+          setRewardBanner(null);
+        }}
+        onUpdateRoom={(nextState, nextTurnId, winnerName) =>
+          handleUpdateRoomState(activeRoom, nextState, nextTurnId, winnerName)
+        }
+        onStartNextRound={(nextState, starterId) =>
+          handleStartNextUnoRound(activeRoom, nextState, starterId)
+        }
+      />
+    );
+  }
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -426,10 +485,10 @@ export default function GamesTabScreen() {
               <Ionicons name="albums" size={26} color={Colors.primary} />
             </View>
             <View style={styles.menuBody}>
-              <Text style={styles.menuTag}>ONLINE REAL-TIME · 2 HP</Text>
-              <Text style={styles.menuTitle}>Uno Pasangan</Text>
+              <Text style={styles.menuTag}>ONLINE REAL-TIME · 4 COLORS</Text>
+              <Text style={styles.menuTitle}>Uno 4 Colors Pasangan</Text>
               <Text style={styles.menuDesc}>
-                Kartu warna, Skip, Reverse, & +2 tersinkron langsung antar HP · +25 XP
+                Meja 4 Colors (Wild, +3/+4, Skip, Reverse, tombol &quot;1&quot;, &amp; musik Lo-Fi) · +25 XP
               </Text>
             </View>
           </Pressable>
@@ -513,28 +572,6 @@ export default function GamesTabScreen() {
               style={styles.primaryBtn}
             >
               <Text style={styles.primaryBtnText}>Buat Room Ular Tangga Baru</Text>
-            </Pressable>
-          )}
-        </View>
-      )}
-
-      {mode === 'UNO' && inActiveRoom && activeRoom && (
-        <View style={styles.arenaWrap}>
-          <UnoCoupleGame
-            room={activeRoom as unknown as GameRoom<UnoRoomState>}
-            myUserId={myUserId}
-            myName={myName}
-            busy={busy}
-            onUpdateRoom={(nextState, nextTurnId, winnerName) =>
-              handleUpdateRoomState(activeRoom, nextState, nextTurnId, winnerName)
-            }
-          />
-          {activeRoom.status === 'FINISHED' && (
-            <Pressable
-              onPress={() => handleCreateOnlineRoom('UNO')}
-              style={styles.primaryBtn}
-            >
-              <Text style={styles.primaryBtnText}>Buat Room Uno Baru</Text>
             </Pressable>
           )}
         </View>
